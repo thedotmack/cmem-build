@@ -224,6 +224,16 @@ class ReadinessTest(unittest.TestCase):
         self.assertFalse(runner.bundled_adapter([sys.executable, adapter, 'agent', '--x'], 'agent'))
         self.assertFalse(runner.bundled_adapter([sys.executable, adapter, 'agent'], 'reviewer'))
 
+    def test_native_prepare_is_not_vouched_for_by_the_codex_probe(self):
+        self.start()
+        env = {'CMEM_BUILD_CLAUDE_MEM_HOST': 'codex'}
+        result = self.cli('prepare', str(self.path), env=env)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('native subagent', result.stderr)
+        self.assertIn('--claude-mem-probe', result.stderr)
+        self.assertFalse([e for e in runner.load(self.path)['events'] if e['kind'] in ('dispatch', 'claude-mem-ready')])
+        self.assertFalse(runner.bundled_adapter(['python3', 'skills/cmem-build/scripts/codex_adapter.py', 'agent'], 'agent'))
+
     def test_runner_probes_only_the_remaining_stages(self):
         self.start()
         with patch.object(runner, 'check_claude_mem', return_value={'host': 'command', 'launches': [], 'timeline': 'present'}) as check:

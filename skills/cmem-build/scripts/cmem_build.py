@@ -410,10 +410,13 @@ def check_claude_mem(host, cwd, probe=None, stages=None):
 def bundled_adapter(cmd, mode):
     """True when cmd is exactly python + the bundled Codex adapter + mode, with nothing that could change its Codex profile."""
     return (isinstance(cmd, list) and len(cmd) == 3 and re.fullmatch(r'python[\d.]*', Path(cmd[0]).name) is not None
-            and Path(cmd[1]).resolve() == ADAPTER and cmd[2] == mode)
+            and Path(cmd[1]).is_absolute() and Path(cmd[1]).resolve() == ADAPTER and cmd[2] == mode)
 
 
-def require_claude_mem(path, state, host, probe, reviewer_only=False, commands=()):
+def require_claude_mem(path, state, host, probe, reviewer_only=False, commands=(), native=False):
+    if native and host == 'codex':
+        raise not_ready(host, 'prepare hands the prompt to a native subagent, whose launch path (and hooks, such as SubagentStart) the built-in Codex check does not exercise.',
+                        'use --claude-mem-host command with a --claude-mem-probe that launches the native stage agent and reviewer, or use run with the bundled adapter.')
     # The built-in Codex check launches the bundled adapter, so it can only vouch for those exact commands.
     for cmd, mode in commands:
         if host == 'codex' and cmd and not bundled_adapter(cmd, mode):
@@ -1189,7 +1192,7 @@ def main(argv=None):
                     edges.extend({'source':key,'target':r,'kind':'supported_by'} for r in val['evidence_ids'])
             out={'nodes':nodes,'edges':edges}
         elif a.cmd=='prepare':
-            require_claude_mem(path,state,a.claude_mem_host,command(a.claude_mem_probe))
+            require_claude_mem(path,state,a.claude_mem_host,command(a.claude_mem_probe),native=True)
             out=prepare(path,state)
         elif a.cmd=='checkpoint': out={'event':record_checkpoint(path,state,read_json(a.input))}
         elif a.cmd=='finish': out={'event':record_result(path,state,read_json(a.input))}
