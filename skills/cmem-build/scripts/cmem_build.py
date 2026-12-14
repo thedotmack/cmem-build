@@ -444,7 +444,7 @@ def make_prompt(path,state):
             'In steering_applied, list the id of each steering correction you applied.\n')
 
 
-def prepare(path,state):
+def prepare(path,state,adapter=False):
     if state['pending']:
         raise ValueError('Resolve pending review first.')
     if state.get('inflight'):
@@ -458,7 +458,8 @@ def prepare(path,state):
     attempt=state['attempt']
     p=Path(path)/'prompts'/f'{attempt:04d}-{stage}.md'
     atomic(p,prompt)
-    ref=event(state,'dispatch',stage=stage,attempt=attempt,prompt=str(p.relative_to(path)),prompt_sha256=digest(prompt),skill_sha256=state['skills'][stage],intent_version=state['intent_versions'][-1]['version'],steering=delivered)
+    ref=event(state,'dispatch',stage=stage,attempt=attempt,prompt=str(p.relative_to(path)),prompt_sha256=digest(prompt),skill_sha256=state['skills'][stage],intent_version=state['intent_versions'][-1]['version'],steering=delivered,
+            **({'adapter':True} if adapter else {}))
     state['inflight']=ref
     save(path,state)
     return {'type':'start','run_id':state['run_id'],'stage':stage,'attempt':attempt,'dispatch_id':ref,'cwd':state['cwd'],'prompt':prompt,
@@ -546,6 +547,20 @@ def steering_dispositions(state,obj,deferred=(),live_by_id=False):
     else:
         carried=set()
     prompted=[s for s in state['steering'] if s['id'] in carried and s['id'] not in live_ids and not s.get('applied') and current_intent(state,s)]
+    # An adapter attempt (flagged at dispatch, or with steering-sent/deferred events from an older runner)
+    # delivers a live correction only when a steering-sent event follows it, so a recovered finish
+    # cannot count a correction that was never sent.
+    start=[e['id'] for e in state['events']].index(dispatch['id']) if dispatch else len(state['events'])
+    since=state['events'][start:]
+    if dispatch.get('adapter') or any(e['kind'] in ('steering-sent','steering-deferred') for e in since):
+        live_by_id=True
+        for n,e in enumerate(since):
+            if e['kind']=='intervention' and e['id'] in live_ids:
+                after=[]
+                for x in since[n+1:]:
+                    if x['kind']=='intervention': break
+                    after.append(x['kind'])
+                if 'steering-sent' not in after: deferred.add(e['id'])
     def live_acked(iv): return isinstance(ack,list) and iv['id'] in ack if live_by_id else acked(iv)
     return [(s,acked(s),False) for s in prompted]+[(iv,iv['id'] not in deferred and live_acked(iv),True) for iv in live]
 
@@ -793,7 +808,7 @@ def close_quietly(stream):
 
 
 def run_agent(path,state,agent,reviewer,timeout,review_timeout,live_budget):
-    start=prepare(path,state)
+    start=prepare(path,state,adapter=True)
     proc=subprocess.Popen(agent,cwd=state['cwd'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=None,text=True,bufsize=1)
     lines=queue.Queue()
     deadline=monotonic()+timeout
