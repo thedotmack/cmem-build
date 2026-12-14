@@ -1,10 +1,13 @@
 import importlib.util
+import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[1]
 SCRIPT=ROOT/'skills/cmem-build/scripts/cmem_build.py'
@@ -66,12 +69,120 @@ class RuntimeTest(unittest.TestCase):
     def test_bad_evidence_ref(self):
         s=self.start();self.stage(s);d=self.review(s);d['assessments'][0]['evidence_ids']=['invented']
         with self.assertRaisesRegex(ValueError,'unknown'):b.apply_review(self.path,s,d)
+    def test_review_correction_limit(self):
+        for choice in ('steer', 'revise'):
+            for length in (1201, 6000, 6001):
+                with self.subTest(choice=choice, length=length):
+                    state = self.start()
+                    if choice == 'steer':
+                        b.prepare(self.path, state)
+                        b.record_checkpoint(self.path, state, {'kind': 'finding', 'summary': 'fixture'})
+                    else:
+                        self.stage(state)
+                    message = 'x' * length
+                    decision = {'decision': choice, 'reason': 'fixture', 'message': message}
+                    if length == 6001:
+                        before = b.load(self.path)
+                        with self.assertRaisesRegex(ValueError, 'review.message.*6000'):
+                            b.apply_review(self.path, state, decision)
+                        self.assertEqual(state, before)
+                        self.assertEqual(b.load(self.path), before)
+                    else:
+                        self.assertEqual(b.apply_review(self.path, state, decision), message)
+                        saved = b.load(self.path)
+                        self.assertIsNone(saved['pending'])
+                        self.assertEqual(saved['steering'][-1]['message'], message)
+
+    def test_reviewer_timeout_precedence(self):
+        env_name = 'CMEM_BUILD_REVIEW_TIMEOUT'
+        for cmd in ('run', 'learn'):
+            for env, flags, expected in ((None, [], 1200), ('77', [], 77), ('77', ['--review-timeout', '99'], 99)):
+                with self.subTest(cmd=cmd, env=env, flags=flags), patch.dict(os.environ):
+                    if env is None:
+                        os.environ.pop(env_name, None)
+                    else:
+                        os.environ[env_name] = env
+                    state = self.start('research')
+                    self.stage(state)
+                    args = [cmd, str(self.path), '--reviewer', 'fixture-reviewer', *flags]
+                    if cmd == 'learn':
+                        b.apply_review(self.path, state, self.review(state))
+                    else:
+                        args.extend(['--agent', 'fixture-agent'])
+                    error = subprocess.TimeoutExpired('fixture-reviewer', expected)
+                    with patch.object(b.subprocess, 'run', side_effect=error) as reviewer:
+                        with self.assertRaises(subprocess.TimeoutExpired):
+                            b.main(args)
+                    self.assertEqual(reviewer.call_args.kwargs['timeout'], expected)
     def test_no_receipt_no_completion_and_no_double_dispatch(self):
         s=self.start()
         with self.assertRaises(ValueError):b.record_result(self.path,s,{'status':'complete','summary':'no dispatch','evidence':[]})
         b.prepare(self.path,s)
         with self.assertRaisesRegex(ValueError,'previous dispatch'):b.prepare(self.path,s)
         with self.assertRaisesRegex(ValueError,'needs evidence'):b.record_result(self.path,s,{'status':'complete','summary':'no evidence','evidence':[]})
+
+    def test_queued_receipt_survives_slow_live_reviews(self):
+        state = self.start('research')
+        events = [{'type': 'event', 'kind': 'checkpoint', 'summary': summary} for summary in ('First', 'Second')]
+        events.append({'type': 'result', 'status': 'complete', 'summary': 'Done', 'evidence': [
+            {'kind': 'document', 'ref': 'fixture', 'description': 'Report'}]})
+        elapsed = 0
+
+        def review(command, payload, cwd, timeout):
+            nonlocal elapsed
+            if payload['type'] == 'live':
+                elapsed += 950
+                return {'decision': 'observe', 'reason': 'Continue.'}
+            return self.review(state)
+
+        # Run the stdout reader to completion first so all lines arrive at time zero.
+        with (patch.object(b.subprocess, 'Popen') as popen,
+              patch.object(b.threading.Thread, 'start', b.threading.Thread.run),
+              patch.object(b, 'monotonic', side_effect=lambda: elapsed),
+              patch.object(b, 'invoke', side_effect=review)):
+            proc = popen.return_value
+            proc.stdin = io.StringIO()
+            proc.stdout = io.StringIO(''.join(json.dumps(event) + '\n' for event in events))
+            proc.wait.return_value = 0
+            b.run_agent(self.path, state, ['agent'], ['reviewer'], 1800, 1200, 2)
+        self.assertEqual(elapsed, 1900)
+        saved = b.load(self.path)
+        self.assertEqual(saved['status'], 'endpoint-reached')
+        self.assertIsNone(saved['inflight'])
+
+    def test_agent_without_receipt_still_times_out(self):
+        state = self.start()
+        agent = [sys.executable, '-c', 'import time; time.sleep(5)']
+        with self.assertRaisesRegex(TimeoutError, 'Stage adapter timed out'):
+            b.run_agent(self.path, state, agent, ['reviewer'], 0.05, 1200, 2)
+        saved = b.load(self.path)
+        self.assertIsNotNone(saved['inflight'])
+        self.assertFalse(saved['results'])
+
+    def test_slow_live_review_drains_checkpoints_and_times_out_without_receipt(self):
+        state = self.start()
+        lines = b.queue.Queue()
+        for summary in ('First', 'Second'):
+            lines.put((0, json.dumps({'type': 'event', 'kind': 'checkpoint', 'summary': summary})))
+        elapsed = 0
+
+        def review(*args):
+            nonlocal elapsed
+            elapsed += 2
+            return {'decision': 'observe', 'reason': 'Continue.'}
+
+        # Both checkpoints arrived at time zero. The agent still has stdout open.
+        with (patch.object(b.subprocess, 'Popen'),
+              patch.object(b.threading.Thread, 'start'),
+              patch.object(b.queue, 'Queue', return_value=lines),
+              patch.object(b, 'monotonic', side_effect=lambda: elapsed),
+              patch.object(b, 'invoke', side_effect=review) as reviewer):
+            with self.assertRaisesRegex(TimeoutError, 'Stage adapter timed out'):
+                b.run_agent(self.path, state, ['agent'], ['reviewer'], 1, 1200, 2)
+        reviewer.assert_called_once()
+        retained = [e['summary'] for e in b.load(self.path)['events'] if e['kind'] == 'checkpoint-unreviewed']
+        self.assertEqual(retained, ['Second'])
+
     def test_intent_revision_retains_history(self):
         s=self.start();old=b.intents(s)[0]['id'];self.intent.write_text('- Deliver the requested artifact.\n- Verify the new behavior.\n')
         b.revise_intent(self.path,s,self.intent,'Human changed second intention')

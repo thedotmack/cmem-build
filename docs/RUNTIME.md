@@ -23,6 +23,8 @@ python3 "$RUNNER" run "$RUN" --agent "python3 '$ADAPTER' agent" --reviewer "pyth
 python3 "$RUNNER" status "$RUN"
 ```
 
+Each reviewer invocation has a 1200-second timeout. Set `CMEM_BUILD_REVIEW_TIMEOUT` to change the default, or pass `--review-timeout SECONDS` to `run` or `learn` to override it for that command. The agent’s `--timeout` runs during live reviews. At the deadline, the runner stops starting live reviews, retains checkpoints queued by then, and processes any timely receipt for stage review.
+
 Endpoint choices: `research`, `make-plan`, `do`, `babysit`, `release`, `childhood`. Start with the agreed idea and Intent Spec; the six execution stages run in order, with proportional discovery and reuse of prior evidence. The runner does not force a user into a new human approval step if the endpoint is clear.
 
 Codex emits events while working; the observer can run on those events. `codex exec` cannot accept an arbitrary mid-turn correction. The runner therefore carries a detected correction into the next fresh stage attempt, even if the agent reported complete. It does not falsely claim mid-tool steering. A cooperative bidirectional host can accept steering on its live input stream. The runner does not currently cancel an in-flight tool action.
@@ -53,7 +55,11 @@ The Codex adapter skips leading `VAR=value` assignments in shell text and recurs
 
 The first observation for each basename and exit code retains its evidence and consumes no live review.
 
-The reviewer is a separate process per invocation: one JSON payload on stdin, one JSON object on stdout, then exit. Live response: `decision: observe|steer`, `reason`, `message` (required if steering), `assessments`. Stage response: `decision: accept|revise|blocked`, `reason`, `message` (required if revising), `assessments`. Each assessment has `intent_id`, `status: unverified|planned|partial|verified|contradicted`, `evidence_ids` (runner event IDs), and `reason`. `accept` requires a current assessment for every intent and a complete agent receipt. Only actual execution evidence can support `verified`; plan coverage is distinct. A reviewer must inspect whether the referenced evidence truly establishes the intent, not simply repeat the agent's assertion. The runner checks structural provenance, not semantic truth.
+The runner starts a separate reviewer process for each invocation. The reviewer reads one JSON payload on stdin and returns one JSON object on stdout. For a live checkpoint, choose `observe` or `steer`. For a stage receipt, choose `accept`, `revise`, or `blocked`. Include `decision`, `reason`, and `assessments`. Both `steer` and `revise` require a nonempty correction in `message`, up to 6000 characters.
+
+Each assessment includes `intent_id`, `status`, `evidence_ids`, and `reason`. The payload’s `valid_evidence_ids` lists all evidence events, including those older than the recent history window. Use only these IDs in assessments. Every status except `unverified` requires at least one. The payload’s `allowed_statuses` includes `unverified`, `planned`, `partial`, and `contradicted` during research and make-plan. Later stages also allow `verified` when actual execution evidence supports the intent. To `accept` a stage, assess every current intent and confirm the agent returned a complete receipt. The runner checks the references. The reviewer judges whether the cited evidence establishes the intent.
+
+If a stage or learning reviewer exits successfully with an invalid answer, including invalid UTF-8, unpaired surrogates in review text, or excessively nested JSON, the runner sends the same review context once more with the validation error. A second invalid answer records a `review-rejected` event and exits with an error and a retry command. For a pending stage, repeat the original `run` command to review the saved receipt before dispatching more work. For learning, use `learn RUN --reviewer '<reviewer command>'` to finish the review against the saved terminal outcome.
 
 Live calls are bounded (default three per attempt) and deduplicate identical material checkpoints; remaining checkpoints are kept for the final review. No polling of product state. An unavailable reviewer is a coverage gap, not successful verification. Stage review is mandatory. An accepted Childhood result with unmet intentions leaves the run blocked, not done. `status` reports verified count, percent and individual dispositions, including contradictions and unverified items.
 
@@ -64,6 +70,8 @@ The skill mirrors concise stage checkpoints and linked work products through nat
 ## Learning and skill releases
 
 One learning decision per terminal run, no automatic rewrite during execution. The reviewer can return `decision: unchanged|propose`, `reason`, `evidence_ids`, `alternative`, `next_test`, and for a proposal `skill` (an executed stage), `new_text` (entire revised SKILL.md). Proposals also name the behavior pattern, causal hypothesis and exact original instruction excerpt. The runner stores original/revised text, hashes and an exact diff in `learning.json` plus the event history. `graph RUN` exports evidence, intent and intervention links. Learning does not authorize publishing a change.
+
+Learning decisions must cite at least one relevant event ID from `history`. A blocked stage receipt or an intervention can support the decision.
 
 Inspect the proposal, then explicitly adopt it into a source checkout:
 

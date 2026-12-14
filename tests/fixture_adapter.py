@@ -1,8 +1,29 @@
 """Synthetic subprocess adapter, never represents a real build."""
-import json,sys
+import json,sys,time
+from pathlib import Path
 
 def emit(o):print(json.dumps(o),flush=True)
 x=json.loads(sys.stdin.readline())
+if sys.argv[1]=='scripted-reviewer':
+    script=Path(sys.argv[2])
+    log=script.with_suffix('.jsonl')
+    index=len(log.read_text().splitlines()) if log.exists() else 0
+    with log.open('a') as stream:
+        stream.write(json.dumps(x)+'\n')
+    response=json.loads(script.read_text())[index]
+    if response is not None:
+        if 'delay' in response: time.sleep(response['delay'])
+        if 'change_snapshot' in response:
+            Path(response['change_snapshot']).write_text('changed during review')
+        if 'stdout_bytes' in response:
+            sys.stdout.buffer.write(bytes(response['stdout_bytes']))
+        else:
+            print(response['stdout'])
+        sys.exit(response.get('exit',0))
+    if x['type']=='learning':
+        emit({'decision':'unchanged','reason':'Synthetic review.','alternative':'Limited sample.',
+              'next_test':'Check the next run.','evidence_ids':[x['history'][-1]['id']]})
+        sys.exit(0)
 if sys.argv[1]=='agent':
     stage=x['stage']
     if stage=='do':
