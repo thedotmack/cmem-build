@@ -11,13 +11,15 @@ from unittest.mock import patch
 
 
 @contextmanager
-def fake_codex(root, events=(), **overrides):
+def fake_codex(root, events=(), *, stage_artifacts=None, **overrides):
     """Put a fake codex on PATH and yield its JSONL invocation log under root."""
     directory = Path(tempfile.mkdtemp(prefix="fake-codex-", dir=root)).resolve()
     executable = directory / "codex"
     shutil.copyfile(__file__, executable)
     executable.chmod(0o755)
     (directory / "events.json").write_text(json.dumps(list(events)), encoding="utf-8")
+    if stage_artifacts is not None:
+        (directory / "stage_artifacts.json").write_text(json.dumps(stage_artifacts), encoding="utf-8")
     log = directory / "invocations.jsonl"
     log.touch()
     with patch.dict(os.environ):
@@ -60,14 +62,29 @@ def main():
     prompt = sys.stdin.read()
     payload = {} if "status" in fields else json.loads(prompt.rstrip("\n").rsplit("\n", 1)[-1])
     mode = payload.get("type", "agent")
+    invocation = {"mode": mode, "argv": args}
+    artifacts_file = directory / "stage_artifacts.json"
+    if artifacts_file.exists() and mode == "agent":
+        context = prompt.split("\n# Current build context\n", 1)[1]
+        data = json.JSONDecoder().raw_decode(context)[0]
+        invocation["stage"] = data["stage"]
+        invocation["accepted_artifacts"] = {
+            row["stage"]: Path(row["artifact"]).read_text(encoding="utf-8")
+            for row in data["prior_results"] if row["decision"] == "accept"
+        }
+    if mode == "stage":
+        invocation["payload"] = payload
     with (directory / "invocations.jsonl").open("a", encoding="utf-8") as log:
-        print(json.dumps({"mode": mode, "argv": args}), file=log)
+        print(json.dumps(invocation), file=log)
     if mode == "agent":
         for event in json.loads((directory / "events.json").read_text(encoding="utf-8")):
             print(json.dumps(event), flush=True)
-        result = {"status": "complete", "summary": "Synthetic stage completed.", "evidence": [
+        result = {"status": "complete", "summary": "Synthetic stage completed.", "artifact": None, "evidence": [
             {"kind": "document", "ref": "fixture:plan", "description": "Synthetic planning evidence."}
         ]}
+        if artifacts_file.exists():
+            assert "artifact" in fields, "Agent schema must support the artifact field"
+            result["artifact"] = json.loads(artifacts_file.read_text(encoding="utf-8"))[invocation["stage"]]
     else:
         result = review_receipt(mode, payload)
         assert result["decision"] in fields["decision"]["enum"], "Unexpected reviewer schema"

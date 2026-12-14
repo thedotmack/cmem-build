@@ -25,7 +25,7 @@ def enum(*values):return {'type':'string','enum':list(values)}
 
 EVIDENCE=obj(kind=S,ref=S,description=S)
 ASSESS=obj(intent_id=S,status=enum('unverified','planned','partial','verified','contradicted'),evidence_ids=arr(S),reason=S)
-RESULT=obj(status=enum('complete','continue','blocked'),summary=S,evidence=arr(EVIDENCE))
+RESULT=obj(status=enum('complete','continue','blocked'),summary=S,evidence=arr(EVIDENCE),artifact={'type':['string','null']})
 LIVE=obj(decision=enum('observe','steer'),reason=S,message=S,assessments=arr(ASSESS))
 STAGE=obj(decision=enum('accept','revise','blocked'),reason=S,message=S,assessments=arr(ASSESS))
 LEARN=obj(decision=enum('unchanged','propose'),reason=S,evidence_ids=arr(S),alternative=S,next_test=S,skill=S,new_text=S,pattern=S,hypothesis=S,instruction_excerpt=S,prior_assessment=obj(status=enum('improved','regressed','inconclusive','not-comparable'),reason=S,evidence_ids=arr(S)))
