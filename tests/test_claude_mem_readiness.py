@@ -202,6 +202,28 @@ class ReadinessTest(unittest.TestCase):
             self.codex_check('no-context-first', stages=['research'])
         self.assertEqual(self.sandboxes(), ['read-only', 'read-only'])  # the reviewer launch passed; the read-only agent did not
 
+    def test_codex_check_vouches_only_for_the_bundled_adapter_commands(self):
+        self.start()
+        adapter = str(runner.ADAPTER)
+        bundled = json.dumps([sys.executable, adapter, 'reviewer'])
+        other_profile = json.dumps(['env', 'CODEX_HOME=/elsewhere', sys.executable, adapter, 'reviewer'])
+        env = {'CMEM_BUILD_CLAUDE_MEM_HOST': 'codex', 'CODEX_HOME': str(self.root / 'nowhere')}
+        agent = json.dumps([sys.executable, adapter, 'agent'])
+        # The default profile is not even configured here; a wrapper that picks another profile must still be refused first.
+        result = self.cli('run', str(self.path), '--agent', agent, '--reviewer', other_profile, env=env)
+        self.assertIn('not the bundled Codex adapter', result.stderr)
+        self.assertIn('--claude-mem-probe', result.stderr)
+        self.assertFalse([e for e in runner.load(self.path)['events'] if e['kind'] in ('dispatch', 'claude-mem-ready')])
+        result = self.cli('learn', str(self.path), '--reviewer', other_profile, env=env)
+        self.assertIn('not the bundled Codex adapter', result.stderr)
+        # The bundled commands get past this gate and reach the real Codex checks (which fail here: no hooks).
+        result = self.cli('learn', str(self.path), '--reviewer', bundled, env=env)
+        self.assertNotIn('not the bundled Codex adapter', result.stderr)
+        self.assertIn('npx claude-mem install --ide codex-cli', result.stderr)
+        self.assertTrue(runner.bundled_adapter([sys.executable, adapter, 'agent'], 'agent'))
+        self.assertFalse(runner.bundled_adapter([sys.executable, adapter, 'agent', '--x'], 'agent'))
+        self.assertFalse(runner.bundled_adapter([sys.executable, adapter, 'agent'], 'reviewer'))
+
     def test_runner_probes_only_the_remaining_stages(self):
         self.start()
         with patch.object(runner, 'check_claude_mem', return_value={'host': 'command', 'launches': [], 'timeline': 'present'}) as check:

@@ -407,7 +407,18 @@ def check_claude_mem(host, cwd, probe=None, stages=None):
     return ready
 
 
-def require_claude_mem(path, state, host, probe, reviewer_only=False):
+def bundled_adapter(cmd, mode):
+    """True when cmd is exactly python + the bundled Codex adapter + mode, with nothing that could change its Codex profile."""
+    return (isinstance(cmd, list) and len(cmd) == 3 and re.fullmatch(r'python[\d.]*', Path(cmd[0]).name) is not None
+            and Path(cmd[1]).resolve() == ADAPTER and cmd[2] == mode)
+
+
+def require_claude_mem(path, state, host, probe, reviewer_only=False, commands=()):
+    # The built-in Codex check launches the bundled adapter, so it can only vouch for those exact commands.
+    for cmd, mode in commands:
+        if host == 'codex' and cmd and not bundled_adapter(cmd, mode):
+            raise not_ready(host, f'`{shlex.join(cmd)}` is not the bundled Codex adapter `{mode}` command, so the built-in Codex check cannot vouch for it.',
+                            'use the bundled adapter command as is, or use --claude-mem-host command with a --claude-mem-probe that launches exactly what you dispatch.')
     stage = current_stage(state)
     # Only an active run dispatches more stages; otherwise only a reviewer (stage or learning) may start.
     stages = (list(STAGES[STAGES.index(stage):STAGES.index(state['endpoint'])+1])
@@ -1198,7 +1209,7 @@ def main(argv=None):
             if state['learning'] is not None: raise ValueError('This run already has a learning review.')
             if a.input: out=record_learning(path,state,read_json(a.input))
             else:
-                require_claude_mem(path,state,a.claude_mem_host,command(a.claude_mem_probe),reviewer_only=True)
+                require_claude_mem(path,state,a.claude_mem_host,command(a.claude_mem_probe),reviewer_only=True,commands=[(command(a.reviewer),'reviewer')])
                 out=automated_review(path,state,command(a.reviewer),a.review_timeout,'learning')
         elif a.cmd=='apply': adopt(path,state,a.skill_root);out=state['learning']
         elif a.cmd=='run':
@@ -1206,7 +1217,7 @@ def main(argv=None):
             if not reviewer: raise ValueError('Run requires an independent reviewer.')
             if min(a.max_attempts,a.timeout,a.review_timeout)<=0 or a.live_budget<0: raise ValueError('Invalid run limits.')
             # Before any agent or reviewer starts, including a pending review or the learning review.
-            require_claude_mem(path,state,a.claude_mem_host,command(a.claude_mem_probe))
+            require_claude_mem(path,state,a.claude_mem_host,command(a.claude_mem_probe),commands=[(agent,'agent'),(reviewer,'reviewer')])
             if state['pending']:
                 if state['pending']['type']=='stage': automated_review(path,state,reviewer,a.review_timeout,'stage')
                 else: apply_review(path,state,invoke(reviewer,review_payload(path,state),state['cwd'],a.review_timeout))
