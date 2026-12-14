@@ -41,6 +41,7 @@ def review_receipt(mode, payload):
             "alternative": "The fixture supplies all build outcomes.",
             "next_test": "Check outcomes in a comparable build.",
             "skill": "", "new_text": "", "pattern": "", "hypothesis": "", "instruction_excerpt": "",
+            "pillar_check": None,
             "prior_assessment": {"status": "not-comparable", "reason": "Synthetic run.", "evidence_ids": []},
         }
     assessments = []

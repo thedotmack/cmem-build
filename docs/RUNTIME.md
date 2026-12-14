@@ -59,6 +59,8 @@ The first observation for each basename and exit code retains its evidence and c
 
 The runner starts a separate reviewer process for each invocation. The reviewer reads one JSON payload on stdin and returns one JSON object on stdout. For a live checkpoint, choose `observe` or `steer`. For a stage receipt, choose `accept`, `revise`, or `blocked`. Include `decision`, `reason`, and `assessments`. Both `steer` and `revise` require a nonempty correction in `message`, up to 6000 characters.
 
+At initialization the runner snapshots the plugin’s `PILLARS.md` if present. For runs with pillars, live, stage and learning payloads include the run’s verified prompt-audit skill text in `audit` for Pillar 1. Native and Codex reviewers check each proposed change against the pillars and cite violations in `reason`. A live violation requires `steer`. A stage violation requires `revise` or `blocked`. If the recorded pillars snapshot is missing or modified, the runner refuses to prepare a review or adopt a proposal. Runs initialized without pillars keep their original review contract.
+
 Each assessment includes `intent_id`, `status`, `evidence_ids`, and `reason`. The payload’s `valid_evidence_ids` lists all evidence events, including those older than the recent history window. Use only these IDs in assessments. Every status except `unverified` requires at least one. The payload’s `allowed_statuses` includes `unverified`, `planned`, `partial`, and `contradicted` during research and make-plan. Later stages also allow `verified` when actual execution evidence supports the intent. If a live or stage review payload omits `allowed_statuses`, the Codex adapter requires `stage` to derive them. To `accept` a stage, assess every current intent and confirm the agent returned a complete receipt. The runner checks the references. The reviewer judges whether the cited evidence establishes the intent.
 
 If a stage or learning reviewer exits successfully with an invalid answer, including invalid UTF-8, unpaired surrogates in review text, or excessively nested JSON, the runner sends the same review context once more with the validation error. A second invalid answer records a `review-rejected` event and exits with an error and a retry command. For a pending stage, repeat the original `run` command to review the saved receipt before dispatching more work. For learning, use `learn RUN --reviewer '<reviewer command>'` to finish the review against the saved terminal outcome.
@@ -75,13 +77,17 @@ For each release, set `[project].version` in `pyproject.toml` and `version` in `
 
 One learning decision per terminal run, no automatic rewrite during execution. The reviewer can return `decision: unchanged|propose`, `reason`, `evidence_ids`, `alternative`, `next_test`, and for a proposal `skill` (an executed stage), `new_text` (entire revised SKILL.md). Proposals also name the behavior pattern, causal hypothesis and exact original instruction excerpt. The runner stores original/revised text, hashes and an exact diff in `learning.json` plus the event history. `graph RUN` exports evidence, intent and intervention links. Learning does not authorize publishing a change.
 
-Learning decisions must cite at least one relevant event ID from `history`. A blocked stage receipt or an intervention can support the decision.
+Learning decisions must cite at least one relevant event ID from `history`. A blocked stage receipt or an intervention can support the decision. The runner recognizes LF, CRLF and CR line endings when checking the skill name in front matter. It rejects revisions that change only line endings or leading or trailing whitespace.
+
+When the run has pillars, a proposal from either learning input path must include the reviewer’s `pillar_check` with `status` set to `pass` and a nonblank `reason` for the full `new_text`. Return `unchanged` if no compliant revision is justified. The runner binds the check to the SHA-256 of those exact UTF-8 bytes. Adoption requires a passing check with a matching digest, including for previously saved proposals.
 
 Inspect the proposal, then explicitly adopt it into a source checkout:
 
 ```sh
 python3 "$RUNNER" apply "$RUN" --skill-root "$ROOT/skills" --approve
 ```
+
+The runner verifies skill snapshots, saved dispatch prompts and the target skill for `apply` against their recorded hashes. Legacy runs whose state lacks the `pillars_sha256` key normalize line endings to LF for these checks. New runs verify exact UTF-8 bytes, including runs initialized without a pillars file. With `--previous-run`, the runner compares the new skill snapshot to the adopted revision using the previous run’s hash rules.
 
 A stale base hash, changed identity, duplicate adoption or protected skill target is rejected. Git review, tests, commit and versioned plugin release remain normal maintainer actions. A new run uses the new source; existing runs keep their snapshots. Pass `--previous-run /path/to/prior/run` when initializing a comparable build to link the adopted revision and its next test. The terminal reviewer must assess improvement, regression, inconclusive evidence or non-comparability; the runtime checks that the adopted version actually ran before allowing an improvement/regression claim. A regression can motivate a new proposal restoring prior wording. This is evidence-linked learning, not automatic publication or a guarantee of causality. Keep previous skill versions in Git. Do not publish private evidence or traces.
 

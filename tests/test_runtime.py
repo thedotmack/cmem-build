@@ -4,17 +4,29 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
+from skill_fixtures import crlf_skill_source
+
 ROOT=Path(__file__).resolve().parents[1]
 SCRIPT=ROOT/'skills/cmem-build/scripts/cmem_build.py'
 SPEC=importlib.util.spec_from_file_location('cmem_build',SCRIPT)
 b=importlib.util.module_from_spec(SPEC);SPEC.loader.exec_module(b)
 FIXTURE=ROOT/'tests/fixture_adapter.py'
+
+
+def legacy_windows_snapshots(path, state):
+    del state['pillars_sha256']
+    for name in state['skills']:
+        snapshot = path / 'skills' / f'{name}.md'
+        normalized = snapshot.read_text(encoding='utf-8')
+        snapshot.write_bytes(normalized.replace('\n', '\r\n').encode('utf-8'))
+        state['skills'][name] = b.digest(normalized)
 
 class RuntimeTest(unittest.TestCase):
     def setUp(self):
@@ -31,7 +43,9 @@ class RuntimeTest(unittest.TestCase):
         e=b.find_event(s,s['pending']['ref'])['evidence']
         return {'decision':decision,'reason':'fixture review','message':'Fix the output','assessments':[{'intent_id':i['id'],'status':status,'evidence_ids':e,'reason':'fixture'} for i in b.intents(s)]}
     def test_full_subprocess_build_and_learning(self):
-        self.start()
+        with crlf_skill_source(b, 'do') as source:
+            original = source.read_bytes()
+            self.start()
         p=subprocess.run([sys.executable,str(SCRIPT),'run',str(self.path),'--agent',json.dumps([sys.executable,str(FIXTURE),'agent']),'--reviewer',json.dumps([sys.executable,str(FIXTURE),'reviewer']),'--timeout','15','--review-timeout','15'],capture_output=True,text=True,timeout=40)
         self.assertEqual(p.returncode,0,p.stderr)
         r=json.loads(p.stdout);s=b.load(self.path)
@@ -45,8 +59,9 @@ class RuntimeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'already'):b.record_learning(self.path,s,r['learning'])
         # Adopt into a temporary source checkout only; never modify installed skills.
         root=self.root/'adopt';target=root/'do'/'SKILL.md';target.parent.mkdir(parents=True)
-        target.write_text(r['learning']['before'])
-        b.adopt(self.path,s,root);self.assertEqual(target.read_text(),r['learning']['after'])
+        self.assertEqual(r['learning']['before'].encode('utf-8'), original)
+        target.write_bytes(original)
+        b.adopt(self.path,s,root);self.assertEqual(target.read_bytes(),r['learning']['after'].encode('utf-8'))
         self.assertTrue(b.load(self.path)['learning']['applied'])
         with self.assertRaises(ValueError):b.adopt(self.path,s,root)
         # Link the next build to its prior revision; here source was not adopted into the installed skills.
@@ -58,6 +73,60 @@ class RuntimeTest(unittest.TestCase):
             self.stage(s);b.apply_review(self.path,s,self.review(s))
         self.assertEqual(s['status'],'endpoint-reached');self.assertEqual(b.report(s)['verified'],0)
         with self.assertRaises(ValueError):b.prepare(self.path,s)
+
+    def test_all_reviews_use_pillars_from_run_initialization(self):
+        project = self.root / 'project'
+        project.mkdir()
+        (project / 'PILLARS.md').write_text('Target project pillars.', encoding='utf-8')
+        plugin = self.root / 'plugin'
+        skills = shutil.copytree(b.SKILLS, plugin / 'skills')
+        source = plugin / 'PILLARS.md'
+        original = 'Plugin pillars — original.\r\n'
+        with patch.object(b, 'SKILLS', skills):
+            for scenario in ('edited', 'removed', 'absent at init', 'legacy'):
+                with self.subTest(scenario=scenario):
+                    source.unlink(missing_ok=True)
+                    if scenario != 'absent at init':
+                        source.write_bytes(original.encode('utf-8'))
+                    path = b.init(self.req, self.intent, project, 'research', self.root / 'home')
+                    source.write_text('Later plugin pillars.', encoding='utf-8')
+                    if scenario == 'removed':
+                        source.unlink()
+                    if scenario == 'legacy':
+                        (path / 'skills' / 'PILLARS.md').unlink()
+                    expected = original if scenario in ('edited', 'removed') else ''
+                    state = b.load(path)
+                    if scenario == 'legacy':
+                        legacy_windows_snapshots(path, state)
+                    b.prepare(path, state)
+                    b.record_checkpoint(path, state, {'kind': 'finding', 'summary': 'Input missing.'})
+                    self.assertEqual(b.review_payload(path, state)['pillars'], expected)
+                    b.apply_review(path, state, {'decision': 'observe', 'reason': 'Check the input.'})
+                    b.record_result(path, state, {'status': 'blocked', 'summary': 'Input unavailable.'})
+                    self.assertEqual(b.review_payload(path, state)['pillars'], expected)
+                    b.apply_review(path, state, {'decision': 'blocked', 'reason': 'Input required.'})
+                    self.assertEqual(b.learning_payload(path, state)['pillars'], expected)
+
+    def test_modified_or_missing_pillars_snapshot_rejected_by_reviewers(self):
+        state = self.start('research')
+        b.prepare(self.path, state)
+        b.record_checkpoint(self.path, state, {'kind': 'finding', 'summary': 'Input missing.'})
+        live = b.load(self.path)
+        b.apply_review(self.path, state, {'decision': 'observe', 'reason': 'Check the input.'})
+        b.record_result(self.path, state, {'status': 'blocked', 'summary': 'Input unavailable.'})
+        stage = b.load(self.path)
+        b.apply_review(self.path, state, {'decision': 'blocked', 'reason': 'Input required.'})
+        snapshot = self.path / 'skills' / 'PILLARS.md'
+        snapshot.write_bytes(snapshot.read_bytes() + b'Changed during the run.')
+        for damage in ('changed', 'missing'):
+            if damage == 'missing':
+                snapshot.unlink()
+            for pending in (live, stage):
+                with self.subTest(kind=pending['pending']['type'], damage=damage), self.assertRaisesRegex(ValueError, 'pillars snapshot ' + damage):
+                    b.review_payload(self.path, pending)
+            with self.assertRaisesRegex(ValueError, 'pillars snapshot ' + damage):
+                b.learning_payload(self.path, state)
+
     def test_cannot_verify_from_planning(self):
         s=self.start();self.stage(s,kind='test')
         with self.assertRaisesRegex(ValueError,'actual execution'):b.apply_review(self.path,s,self.review(s,status='verified'))
@@ -200,9 +269,222 @@ class RuntimeTest(unittest.TestCase):
     def test_stale_proposal_refused(self):
         s=self.start('research');self.stage(s);b.apply_review(self.path,s,self.review(s))
         before=b.read_skill(self.path,'research',s)
-        b.record_learning(self.path,s,{'decision':'propose','reason':'fixture','alternative':'unknown','next_test':'next test','skill':'research','new_text':before+'\nNew test.\n','instruction_excerpt':'Use fresh agents','evidence_ids':[s['results'][0]['result']]})
+        b.record_learning(self.path,s,{'decision':'propose','reason':'fixture','alternative':'unknown','next_test':'next test','skill':'research','new_text':before+'\nNew test.\n','instruction_excerpt':'Use fresh agents','evidence_ids':[s['results'][0]['result']], 'pillar_check':{'status':'pass','reason':'Fixture review.'}})
         root=self.root/'adopt';p=root/'research'/'SKILL.md';p.parent.mkdir(parents=True);p.write_text('changed since run')
         with self.assertRaisesRegex(ValueError,'stale'):b.adopt(self.path,s,root)
+
+    def test_removing_only_final_newline_is_not_a_revision(self):
+        state = self.start('research')
+        self.stage(state)
+        b.apply_review(self.path, state, self.review(state))
+        before = b.read_skill(self.path, 'research', state)
+        self.assertTrue(before.endswith('\n'))
+        with self.assertRaisesRegex(ValueError, 'change its text'):
+            b.record_learning(self.path, state, {
+                'decision': 'propose', 'skill': 'research', 'new_text': before[:-1],
+                'reason': 'Fixture review.', 'alternative': 'Unknown.', 'next_test': 'Compare outcomes.',
+                'instruction_excerpt': 'Use fresh agents', 'evidence_ids': [state['results'][0]['result']],
+                'pillar_check': {'status': 'pass', 'reason': 'Fixture review.'}})
+
+    def test_line_ending_conversion_alone_is_not_a_revision(self):
+        state = self.start('research')
+        self.stage(state)
+        b.apply_review(self.path, state, self.review(state))
+        payload = b.learning_payload(self.path, state)
+        lf = payload['stage_skills']['research'].replace('\r\n', '\n')
+        crlf = lf.replace('\n', '\r\n')
+        for before, after in ((lf, crlf), (crlf, lf)):
+            with self.subTest(from_crlf=before == crlf):
+                payload['stage_skills']['research'] = before
+                answer = {'decision': 'propose', 'skill': 'research', 'new_text': after,
+                          'reason': 'Fixture review.', 'alternative': 'Unknown.', 'next_test': 'Compare outcomes.',
+                          'instruction_excerpt': 'Use fresh agents', 'evidence_ids': [state['results'][0]['result']],
+                          'pillar_check': {'status': 'pass', 'reason': 'Fixture review.'}}
+                with self.assertRaisesRegex(ValueError, 'change its text'):
+                    b.validate_learning(state, answer, payload)
+
+    def test_adopts_cr_only_revision_byte_for_byte(self):
+        skills = shutil.copytree(b.SKILLS, self.root / 'skills')
+        shutil.copy(b.SKILLS.parent / 'PILLARS.md', self.root)
+        target = skills / 'research' / 'SKILL.md'
+        original = target.read_text(encoding='utf-8').replace('\n', '\r')
+        target.write_bytes(original.encode('utf-8'))
+        with patch.object(b, 'SKILLS', skills):
+            state = self.start('research')
+        self.stage(state)
+        b.apply_review(self.path, state, self.review(state))
+        snapshot = b.learning_payload(self.path, state)['stage_skills']['research']
+        self.assertEqual(snapshot, original)
+        reviewed = snapshot + 'Cite the observed outcome.\r'
+        record = b.record_learning(self.path, state, {
+            'decision': 'propose', 'skill': 'research', 'new_text': reviewed,
+            'reason': 'Fixture review.', 'alternative': 'Unknown.', 'next_test': 'Compare outcomes.',
+            'instruction_excerpt': 'Use fresh agents', 'evidence_ids': [state['results'][0]['result']],
+            'pillar_check': {'status': 'pass', 'reason': 'Fixture review.'}})
+        self.assertEqual(record['pillar_check']['new_sha256'], b.digest(reviewed))
+        b.adopt(self.path, b.load(self.path), skills)
+        self.assertEqual(target.read_bytes(), reviewed.encode('utf-8'))
+
+    def test_previous_run_recognizes_adopted_crlf_revision(self):
+        state = self.start('research')
+        self.stage(state)
+        b.apply_review(self.path, state, self.review(state))
+        revised = b.read_skill(self.path, 'research', state) + '\nCite the observed outcome.\r\n'
+        answer = {'decision': 'propose', 'skill': 'research', 'new_text': revised,
+                  'reason': 'Fixture review.', 'alternative': 'Unknown.', 'next_test': 'Compare outcomes.',
+                  'instruction_excerpt': 'Use fresh agents', 'evidence_ids': [state['results'][0]['result']],
+                  'pillar_check': {'status': 'pass', 'reason': 'Fixture review.'}}
+        record = b.record_learning(self.path, state, answer)
+        skills = shutil.copytree(b.SKILLS, self.root / 'plugin' / 'skills')
+        shutil.copy(b.SKILLS.parent / 'PILLARS.md', skills.parent)
+        b.adopt(self.path, state, skills)
+        self.assertEqual(record['pillar_check']['new_sha256'], b.digest(revised))
+        self.assertEqual((skills / 'research' / 'SKILL.md').read_bytes(), revised.encode())
+
+        runner = skills / SCRIPT.relative_to(b.SKILLS)
+        result = subprocess.run([sys.executable, str(runner), 'init', '--request', str(self.req),
+                                 '--intent', str(self.intent), '--cwd', str(self.root), '--endpoint', 'research',
+                                 '--home', str(self.root / 'home'), '--previous-run', str(self.path)],
+                                check=True, capture_output=True, text=True)
+        self.path = Path(result.stdout.strip())
+        state = b.load(self.path)
+        self.assertTrue(state['previous_learning']['version_matches'])
+        self.stage(state)
+        self.assertTrue(b.review_payload(self.path, state)['effective_prompt'].startswith(revised))
+        b.apply_review(self.path, state, self.review(state))
+        refs = [state['results'][0]['result']]
+        assessment = {'status': 'improved', 'reason': 'The receipt cites the outcome.', 'evidence_ids': refs}
+        followup = b.record_learning(self.path, state, {**answer, 'decision': 'unchanged',
+                                     'evidence_ids': refs, 'prior_assessment': assessment})
+        self.assertEqual(followup['prior_assessment']['status'], 'improved')
+
+    def test_previous_run_uses_adopting_runs_newline_contract(self):
+        skills = shutil.copytree(b.SKILLS, self.root / 'skills')
+        target = skills / 'research' / 'SKILL.md'
+        original = target.read_text(encoding='utf-8')
+        revised = original + '\nCite the observed outcome.\n'
+        with patch.object(b, 'SKILLS', skills):
+            for legacy in (True, False):
+                target.write_bytes(original.encode('utf-8'))
+                prior = self.start('research')
+                if legacy:
+                    legacy_windows_snapshots(self.path, prior)
+                self.stage(prior)
+                b.apply_review(self.path, prior, self.review(prior))
+                b.record_learning(self.path, prior, {
+                    'decision': 'propose', 'skill': 'research', 'new_text': revised,
+                    'reason': 'Fixture review.', 'alternative': 'Unknown.', 'next_test': 'Compare outcomes.',
+                    'instruction_excerpt': 'Use fresh agents', 'evidence_ids': [prior['results'][0]['result']]})
+                b.adopt(self.path, prior, skills)
+                crlf = target.read_bytes().replace(b'\n', b'\r\n')
+                for edit in (b'', b'Additional instruction.\r\n'):
+                    with self.subTest(legacy=legacy, edit=edit):
+                        target.write_bytes(crlf + edit)
+                        path = b.init(self.req, self.intent, self.root, 'research', self.root / 'home', self.path)
+                        self.assertEqual(b.load(path)['previous_learning']['version_matches'], legacy and not edit)
+
+    def test_manual_learning_and_apply_require_a_pass_for_the_exact_text(self):
+        state = self.start('research')
+        self.stage(state)
+        b.apply_review(self.path, state, self.review(state))
+        before = b.read_skill(self.path, 'research', state)
+        target = self.root / 'skills' / 'research' / 'SKILL.md'
+        target.parent.mkdir(parents=True)
+        target.write_bytes(before.encode())
+        violating = before + '\nWrite observations directly to Claude-Mem.\n'
+        answer = {'decision': 'propose', 'skill': 'research', 'reason': 'Fixture review.',
+                  'alternative': 'Limited evidence.', 'next_test': 'Inspect the next run.',
+                  'instruction_excerpt': 'Use fresh agents', 'evidence_ids': [state['results'][0]['result']],
+                  'new_text': violating}
+        review_file = self.root / 'review.json'
+        failed = {'status': 'fail', 'reason': 'Pillar 2 reserves observation writes for Claude-Mem.'}
+        for check in (None, failed, {'status': 'pass', 'reason': '   '}):
+            with self.subTest(check=check):
+                if check is not None:
+                    answer['pillar_check'] = check
+                review_file.write_text(json.dumps(answer))
+                proc = subprocess.run([sys.executable, str(SCRIPT), 'learn', str(self.path),
+                                       '--input', str(review_file)], capture_output=True, text=True)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn('pillar_check', proc.stderr)
+                self.assertIsNone(b.load(self.path)['learning'])
+                self.assertFalse((self.path / 'learning.json').exists())
+
+        check = {'status': 'pass', 'reason': 'The edit asks for evidence and preserves native memory.'}
+        reviewed = before + '\nCite the observed outcome.  \n\n'
+        record = b.record_learning(self.path, state, {**answer, 'new_text': reviewed, 'pillar_check': check})
+        self.assertEqual(record['pillar_check'], {**check, 'new_sha256': b.digest(reviewed)})
+        for stored_check in (None, failed, {**check, 'reason': ''}, record['pillar_check']):
+            with self.subTest(stored_check=stored_check):
+                state['learning'] = {**record, 'after': violating, 'new_sha256': b.digest(violating)}
+                if stored_check is None:
+                    del state['learning']['pillar_check']
+                else:
+                    state['learning']['pillar_check'] = stored_check
+                with self.assertRaisesRegex(ValueError, 'pillar'):
+                    b.adopt(self.path, state, target.parents[1])
+                self.assertFalse(state['learning']['applied'])
+                self.assertEqual(target.read_bytes(), before.encode())
+        state['learning'] = record
+        snapshot = self.path / 'skills' / 'PILLARS.md'
+        pillars = snapshot.read_bytes()
+        snapshot.unlink()
+        with self.assertRaisesRegex(ValueError, 'pillars snapshot missing'):
+            b.adopt(self.path, state, target.parents[1])
+        self.assertEqual(target.read_bytes(), before.encode())
+        snapshot.write_bytes(pillars)
+        b.adopt(self.path, state, target.parents[1])
+        self.assertEqual(target.read_bytes(), reviewed.encode())
+
+    def test_legacy_run_adopts_unchanged_crlf_skill(self):
+        state = self.start('research')
+        legacy_windows_snapshots(self.path, state)
+        self.stage(state)
+        dispatch = next(event for event in state['events'] if event['kind'] == 'dispatch')
+        prompt = self.path / dispatch['prompt']
+        normalized = prompt.read_text(encoding='utf-8')
+        self.assertEqual(dispatch['prompt_sha256'], b.digest(normalized))
+        prompt.write_bytes(normalized.replace('\n', '\r\n').encode('utf-8'))
+        self.assertEqual(b.review_payload(self.path, state)['effective_prompt'], normalized)
+        b.apply_review(self.path, state, self.review(state))
+        self.assertEqual(b.learning_payload(self.path, state)['effective_prompts'][0]['text'], normalized)
+        before = b.read_skill(self.path, 'research', state)
+        record = b.record_learning(self.path, state, {
+            'decision': 'propose', 'skill': 'research', 'reason': 'Fixture review.', 'alternative': 'Unknown.',
+            'next_test': 'Compare outcomes.', 'instruction_excerpt': 'Use fresh agents',
+            'evidence_ids': [state['results'][0]['result']], 'new_text': before + '\nCite the outcome.'})
+        target = self.root / 'skills' / 'research' / 'SKILL.md'
+        target.parent.mkdir(parents=True)
+        crlf = before.replace('\n', '\r\n').encode('utf-8')
+        target.write_bytes(crlf + b'Edited since review.\r\n')
+        with self.assertRaisesRegex(ValueError, 'stale proposal'):
+            b.adopt(self.path, b.load(self.path), target.parents[1])
+        target.write_bytes(crlf)
+        b.adopt(self.path, b.load(self.path), target.parents[1])
+        self.assertEqual(target.read_bytes(), record['after'].encode('utf-8'))
+
+    def test_run_initialized_without_pillars_checks_exact_base_bytes(self):
+        skills = shutil.copytree(b.SKILLS, self.root / 'skills')
+        target = skills / 'research' / 'SKILL.md'
+        normalized = target.read_text(encoding='utf-8')
+        before = normalized.replace('\n', '\r\n').encode('utf-8')
+        target.write_bytes(before)
+        with patch.object(b, 'SKILLS', skills):
+            state = self.start('research')
+        self.assertIsNone(state['pillars_sha256'])
+        self.stage(state)
+        b.apply_review(self.path, state, self.review(state))
+        record = b.record_learning(self.path, state, {
+            'decision': 'propose', 'skill': 'research', 'reason': 'Fixture review.', 'alternative': 'Unknown.',
+            'next_test': 'Compare outcomes.', 'instruction_excerpt': 'Use fresh agents',
+            'evidence_ids': [state['results'][0]['result']], 'new_text': normalized + '\nCite the outcome.'})
+        target.write_bytes(normalized.encode('utf-8'))
+        with self.assertRaisesRegex(ValueError, 'stale proposal'):
+            b.adopt(self.path, state, skills)
+        target.write_bytes(before)
+        b.adopt(self.path, state, skills)
+        self.assertEqual(target.read_bytes(), record['after'].encode('utf-8'))
+
     def test_protected_skill_not_learnable(self):
         s=self.start('research');self.stage(s);b.apply_review(self.path,s,self.review(s))
         with self.assertRaisesRegex(ValueError,'executed stage'):

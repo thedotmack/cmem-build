@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from skill_fixtures import crlf_skill_source
+
 
 SCRIPTS = Path(__file__).resolve().parents[1] / 'skills/cmem-build/scripts'
 
@@ -95,6 +97,65 @@ class ReviewContractTest(unittest.TestCase):
                 self.assertIn('cite only IDs from valid_evidence_ids', rules)
                 expected = PLANNING_STATUSES | ({'verified'} if stage == 'do' else set())
                 self.assertEqual(set(prompt_data['allowed_statuses']), expected)
+
+    def test_pillar_instructions_follow_each_review_contract(self):
+        pillars = 'Use the prompt-audit skill for repository text.'
+        dispositions = {
+            'stage': ('revise or blocked for a pillar violation',),
+            'live': ('steer to request a correction for a pillar violation',),
+            'learning': ('propose only when the full new_text complies with the pillars',
+                         'unchanged if no compliant revision is justified'),
+        }
+        for kind, phrases in dispositions.items():
+            with self.subTest(kind=kind):
+                rules, data = capture_prompt({'type': kind, 'stage': 'do', 'pillars': pillars})
+                self.assertEqual(data['pillars'], pillars)
+                self.assertIn('Check the proposed change against the supplied pillars', rules)
+                self.assertIn('Name each violated pillar in reason', rules)
+                for phrase in phrases:
+                    self.assertIn(phrase, rules)
+
+    def test_native_and_codex_reviewers_receive_the_same_pillar_instructions(self):
+        with crlf_skill_source(runner, 'prompt-audit') as source:
+            audit = source.read_bytes().decode('utf-8')
+            path, state = self.start_run()
+        self.assertFalse((Path(state['cwd']) / 'skills/prompt-audit/SKILL.md').exists())
+        runner.prepare(path, state)
+        runner.record_checkpoint(path, state, {'kind': 'finding', 'summary': 'Missing input.'})
+        live = runner.review_payload(path, state)
+        runner.apply_review(path, state, {'decision': 'observe', 'reason': 'Awaiting receipt.'})
+        runner.record_result(path, state, {'status': 'blocked', 'summary': 'Missing input.'})
+        stage = runner.review_payload(path, state)
+        runner.apply_review(path, state, {'decision': 'blocked', 'reason': 'Input required.'})
+        learning = runner.learning_payload(path, state)
+        for payload, words in ((live, ('steer', 'message')), (stage, ('revise', 'message', 'blocked')),
+                               (learning, ('full new_text', 'pillar_check', '"pass"', 'unchanged'))):
+            with self.subTest(kind=payload['type']):
+                instructions = payload['pillar_instructions']
+                self.assertIn('Check every proposed change', instructions)
+                self.assertIn('Cite each violated pillar in reason', instructions)
+                for word in words:
+                    self.assertIn(word, instructions)
+                rules, data = capture_prompt(payload)
+                self.assertIn(instructions, rules)
+                self.assertEqual(payload['audit'], audit)
+                self.assertEqual(data['audit'], audit)
+                self.assertEqual(data['pillars'], (path / 'skills' / 'PILLARS.md').read_bytes().decode())
+
+    def test_live_and_stage_check_audit_snapshot_only_when_pillars_apply(self):
+        path, state = self.start_run()
+        runner.prepare(path, state)
+        runner.record_checkpoint(path, state, {'kind': 'finding', 'summary': 'Missing input.'})
+        live = runner.load(path)
+        runner.apply_review(path, state, {'decision': 'observe', 'reason': 'Awaiting receipt.'})
+        runner.record_result(path, state, {'status': 'blocked', 'summary': 'Missing input.'})
+        (path / 'skills/prompt-audit.md').write_text('Changed after init.', encoding='utf-8')
+        for pending in (live, state):
+            with self.subTest(kind=pending['pending']['type']):
+                with self.assertRaisesRegex(ValueError, 'Run skill snapshot changed: prompt-audit'):
+                    runner.review_payload(path, pending)
+                pending['pillars_sha256'] = None
+                self.assertNotIn('audit', runner.review_payload(path, pending))
 
     def test_missing_stage_rejected_before_codex_when_deriving_statuses(self):
         for kind in ('live', 'stage'):
