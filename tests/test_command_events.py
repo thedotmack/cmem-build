@@ -111,12 +111,29 @@ class CommandEventTest(unittest.TestCase):
         self.assertIn('139', crash['summary'])
         self.assertEqual(by_id[reviews[1]['source']]['kind'], 'stage-result')
 
+    def test_rtk_proxy_reserves_live_review_for_failing_child(self):
+        modes, rows = self.run_with_budget([
+            ('grep', "/bin/bash -lc 'rtk proxy grep TODO README.md'", 1),
+            ('grep-repeat', 'grep TODO other.md', 1),
+            ('unittest', 'rtk proxy python -m unittest', 1),
+            ('retry', ['python', '-m', 'unittest'], 1),
+        ], budget=1)
+        self.assertEqual(modes, ['agent', 'live', 'stage'])
+        by_id = {row['id']: row for row in rows}
+        observations = [e for e in rows if e['kind'] == 'observation']
+        self.assertEqual([by_id[e['evidence'][0]]['ref'] for e in observations],
+                         ['codex:thread:grep', 'codex:thread:retry'])
+        review, = [e for e in rows if e.get('review_type') == 'live']
+        finding = by_id[review['source']]
+        self.assertEqual(finding['checkpoint_kind'], 'finding')
+        self.assertEqual(by_id[finding['evidence'][0]]['ref'], 'codex:thread:unittest')
+
     def test_missing_rtk_and_missing_child_share_an_exit_code(self):
         command = 'rtk proxy npm test'
         modes, rows = self.run_with_budget([
             ('helper', command, 127),
             ('child', command, 127),
-            ('helper-repeat', command, 127),
+            ('helper-repeat', 'rtk proxy grep TODO README.md', 127),
         ], budget=1, outputs={
             'helper': 'bash: line 1: rtk: command not found\n',
             'child': 'sh: 1: npm: not found\n',

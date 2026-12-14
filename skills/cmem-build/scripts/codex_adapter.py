@@ -56,8 +56,8 @@ MISSING_RTK = re.compile(
 EXIT_ONE_OBSERVATIONS = {'grep', 'rg', 'egrep', 'fgrep', 'diff', 'test', '['}
 
 
-def command_head(command):
-    """Return the executable name when the exit belongs to a simple command."""
+def command_argv(command):
+    """Return the arguments when the exit belongs to a simple command."""
     if isinstance(command, str):
         if not SIMPLE_COMMAND.fullmatch(command):
             return None
@@ -70,17 +70,20 @@ def command_head(command):
     head = os.path.basename(command[0])
     if head in SHELLS:
         if len(command) == 3 and command[1] in ('-c', '-lc'):
-            return command_head(command[2])
+            return command_argv(command[2])
         return None
-    return head or None
+    return command
 
 
 def emit_command_event(item, ref, seen_failures):
     code = item['exit_code']
-    head = command_head(item.get('command'))
+    argv = command_argv(item.get('command'))
+    head = os.path.basename(argv[0]) if argv else None
     output = item.get('aggregated_output')
     missing_rtk = (head == 'rtk' and code == 127 and isinstance(output, str)
                    and MISSING_RTK.fullmatch(output.strip()) is not None)
+    if head == 'rtk' and not missing_rtk and len(argv) >= 3 and argv[1] == 'proxy':
+        head = os.path.basename(argv[2])
     benign = (missing_rtk or (head == 'ls' and code == 2)
               or (head in EXIT_ONE_OBSERVATIONS and code == 1))
     signature = (head, code, benign)
