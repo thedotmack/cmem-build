@@ -42,6 +42,12 @@ def read_exact_text(path):
     return path.read_bytes().decode('utf-8')
 
 
+def read_hashed_text(path, state):
+    if 'pillars_sha256' not in state:
+        return path.read_text(encoding='utf-8')
+    return read_exact_text(path)
+
+
 def read_json(path):
     return json.loads(Path(path).read_text(encoding='utf-8'))
 
@@ -170,7 +176,7 @@ def current_stage(state):
 
 
 def read_skill(path,name,state):
-    body = read_exact_text(Path(path)/'skills'/f'{name}.md')
+    body = read_hashed_text(Path(path)/'skills'/f'{name}.md', state)
     if digest(body)!=state['skills'][name]:
         raise ValueError(f'Run skill snapshot changed: {name}')
     return body
@@ -311,7 +317,7 @@ def review_payload(path,state):
     dispatch=next((x for x in reversed(state['events']) if x['kind']=='dispatch' and x['stage']==stage),None)
     effective=None
     if dispatch:
-        effective=read_exact_text(Path(path)/dispatch['prompt'])
+        effective=read_hashed_text(Path(path)/dispatch['prompt'], state)
         if digest(effective)!=dispatch['prompt_sha256']: raise ValueError('Effective prompt snapshot changed.')
     payload = {'type':pending['type'],'review_skill':read_skill(path,'prompt-intelligence',state),'original_request':(Path(path)/'original-request-and-human-clarifications.md').read_text(encoding='utf-8'),
             **pillar_review(path, state, pending['type']),
@@ -544,7 +550,7 @@ def learning_payload(path,state):
     prompts=[]
     for x in state['events']:
         if x['kind']!='dispatch': continue
-        text=read_exact_text(Path(path)/x['prompt'])
+        text=read_hashed_text(Path(path)/x['prompt'], state)
         if digest(text)!=x['prompt_sha256']: raise ValueError('Effective prompt snapshot changed.')
         prompts.append({'dispatch':x['id'],'sha256':x['prompt_sha256'],'text':text})
     return {'type':'learning','review_skill':read_skill(path,'prompt-intelligence',state),'designer':read_skill(path,'prompt-designer',state),
@@ -622,7 +628,7 @@ def adopt(path,state,skill_root):
     if not record or record['decision']!='propose' or record['applied']: raise ValueError('No unapplied proposal.')
     target=Path(skill_root).resolve()/record['skill']/'SKILL.md'
     if target.is_symlink() or target.parent.is_symlink(): raise ValueError('Refusing symlink target.')
-    before = read_exact_text(target) if 'pillars_sha256' in state else target.read_text(encoding='utf-8')
+    before = read_hashed_text(target, state)
     if digest(before)!=record['base_sha256']: raise ValueError('Skill changed since the reviewed run. Refusing stale proposal.')
     if digest(record['after'])!=record['new_sha256']: raise ValueError('Proposal content changed.')
     if state.get('pillars_sha256') is not None:

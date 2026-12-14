@@ -87,7 +87,7 @@ Inspect the proposal, then explicitly adopt it into a source checkout:
 python3 "$RUNNER" apply "$RUN" --skill-root "$ROOT/skills" --approve
 ```
 
-`apply` checks the target skill’s exact bytes against the saved base hash, even for runs initialized without a pillars file. Only legacy runs whose state lacks the `pillars_sha256` key normalize line endings to LF for this comparison.
+The runner verifies skill snapshots, saved dispatch prompts and the target skill for `apply` against their recorded hashes. Legacy runs whose state lacks the `pillars_sha256` key normalize line endings to LF for these checks. New runs verify exact UTF-8 bytes, including runs initialized without a pillars file.
 
 A stale base hash, changed identity, duplicate adoption or protected skill target is rejected. Git review, tests, commit and versioned plugin release remain normal maintainer actions. A new run uses the new source; existing runs keep their snapshots. Pass `--previous-run /path/to/prior/run` when initializing a comparable build to link the adopted revision and its next test. The terminal reviewer must assess improvement, regression, inconclusive evidence or non-comparability; the runtime checks that the adopted version actually ran before allowing an improvement/regression claim. A regression can motivate a new proposal restoring prior wording. This is evidence-linked learning, not automatic publication or a guarantee of causality. Keep previous skill versions in Git. Do not publish private evidence or traces.
 

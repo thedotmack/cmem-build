@@ -11,11 +11,22 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from skill_fixtures import crlf_skill_source
+
 ROOT=Path(__file__).resolve().parents[1]
 SCRIPT=ROOT/'skills/cmem-build/scripts/cmem_build.py'
 SPEC=importlib.util.spec_from_file_location('cmem_build',SCRIPT)
 b=importlib.util.module_from_spec(SPEC);SPEC.loader.exec_module(b)
 FIXTURE=ROOT/'tests/fixture_adapter.py'
+
+
+def legacy_windows_snapshots(path, state):
+    del state['pillars_sha256']
+    for name in state['skills']:
+        snapshot = path / 'skills' / f'{name}.md'
+        normalized = snapshot.read_text(encoding='utf-8')
+        snapshot.write_bytes(normalized.replace('\n', '\r\n').encode('utf-8'))
+        state['skills'][name] = b.digest(normalized)
 
 class RuntimeTest(unittest.TestCase):
     def setUp(self):
@@ -32,7 +43,9 @@ class RuntimeTest(unittest.TestCase):
         e=b.find_event(s,s['pending']['ref'])['evidence']
         return {'decision':decision,'reason':'fixture review','message':'Fix the output','assessments':[{'intent_id':i['id'],'status':status,'evidence_ids':e,'reason':'fixture'} for i in b.intents(s)]}
     def test_full_subprocess_build_and_learning(self):
-        self.start()
+        with crlf_skill_source(b, 'do') as source:
+            original = source.read_bytes()
+            self.start()
         p=subprocess.run([sys.executable,str(SCRIPT),'run',str(self.path),'--agent',json.dumps([sys.executable,str(FIXTURE),'agent']),'--reviewer',json.dumps([sys.executable,str(FIXTURE),'reviewer']),'--timeout','15','--review-timeout','15'],capture_output=True,text=True,timeout=40)
         self.assertEqual(p.returncode,0,p.stderr)
         r=json.loads(p.stdout);s=b.load(self.path)
@@ -46,8 +59,9 @@ class RuntimeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'already'):b.record_learning(self.path,s,r['learning'])
         # Adopt into a temporary source checkout only; never modify installed skills.
         root=self.root/'adopt';target=root/'do'/'SKILL.md';target.parent.mkdir(parents=True)
-        target.write_text(r['learning']['before'])
-        b.adopt(self.path,s,root);self.assertEqual(target.read_text(),r['learning']['after'])
+        self.assertEqual(r['learning']['before'].encode('utf-8'), original)
+        target.write_bytes(original)
+        b.adopt(self.path,s,root);self.assertEqual(target.read_bytes(),r['learning']['after'].encode('utf-8'))
         self.assertTrue(b.load(self.path)['learning']['applied'])
         with self.assertRaises(ValueError):b.adopt(self.path,s,root)
         # Link the next build to its prior revision; here source was not adopted into the installed skills.
@@ -83,7 +97,7 @@ class RuntimeTest(unittest.TestCase):
                     expected = original if scenario in ('edited', 'removed') else ''
                     state = b.load(path)
                     if scenario == 'legacy':
-                        del state['pillars_sha256']
+                        legacy_windows_snapshots(path, state)
                     b.prepare(path, state)
                     b.record_checkpoint(path, state, {'kind': 'finding', 'summary': 'Input missing.'})
                     self.assertEqual(b.review_payload(path, state)['pillars'], expected)
@@ -377,13 +391,16 @@ class RuntimeTest(unittest.TestCase):
 
     def test_legacy_run_adopts_unchanged_crlf_skill(self):
         state = self.start('research')
-        del state['pillars_sha256']
-        snapshot = self.path / 'skills' / 'research.md'
-        normalized = snapshot.read_text(encoding='utf-8')
-        snapshot.write_bytes(normalized.encode('utf-8'))
-        state['skills']['research'] = b.digest(normalized)
+        legacy_windows_snapshots(self.path, state)
         self.stage(state)
+        dispatch = next(event for event in state['events'] if event['kind'] == 'dispatch')
+        prompt = self.path / dispatch['prompt']
+        normalized = prompt.read_text(encoding='utf-8')
+        self.assertEqual(dispatch['prompt_sha256'], b.digest(normalized))
+        prompt.write_bytes(normalized.replace('\n', '\r\n').encode('utf-8'))
+        self.assertEqual(b.review_payload(self.path, state)['effective_prompt'], normalized)
         b.apply_review(self.path, state, self.review(state))
+        self.assertEqual(b.learning_payload(self.path, state)['effective_prompts'][0]['text'], normalized)
         before = b.read_skill(self.path, 'research', state)
         record = b.record_learning(self.path, state, {
             'decision': 'propose', 'skill': 'research', 'reason': 'Fixture review.', 'alternative': 'Unknown.',

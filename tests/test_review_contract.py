@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from skill_fixtures import crlf_skill_source
+
 
 SCRIPTS = Path(__file__).resolve().parents[1] / 'skills/cmem-build/scripts'
 
@@ -114,9 +116,10 @@ class ReviewContractTest(unittest.TestCase):
                     self.assertIn(phrase, rules)
 
     def test_native_and_codex_reviewers_receive_the_same_pillar_instructions(self):
-        path, state = self.start_run()
+        with crlf_skill_source(runner, 'prompt-audit') as source:
+            audit = source.read_bytes().decode('utf-8')
+            path, state = self.start_run()
         self.assertFalse((Path(state['cwd']) / 'skills/prompt-audit/SKILL.md').exists())
-        audit = (path / 'skills/prompt-audit.md').read_text(encoding='utf-8')
         runner.prepare(path, state)
         runner.record_checkpoint(path, state, {'kind': 'finding', 'summary': 'Missing input.'})
         live = runner.review_payload(path, state)
@@ -151,7 +154,7 @@ class ReviewContractTest(unittest.TestCase):
             with self.subTest(kind=pending['pending']['type']):
                 with self.assertRaisesRegex(ValueError, 'Run skill snapshot changed: prompt-audit'):
                     runner.review_payload(path, pending)
-                del pending['pillars_sha256']
+                pending['pillars_sha256'] = None
                 self.assertNotIn('audit', runner.review_payload(path, pending))
 
     def test_missing_stage_rejected_before_codex_when_deriving_statuses(self):
