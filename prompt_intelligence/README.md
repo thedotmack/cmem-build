@@ -29,7 +29,7 @@ pi.skill_history(ledger_path, 'do')                       # proposals, revisions
 pi.SKILL_PATH                                             # the reviewer skill shipped with the package
 ```
 
-`record` validates before it writes and raises `LedgerError` for a bad record. It writes each record as one complete line under a POSIX file lock where one is available, drops a partial last line left by an interrupted append, and sets the file to mode 0600. Pass `record_id=` (and `at=`) to write a record you queued earlier: a record already stored under that id is not written again, so a host can retry safely.
+`record` validates before it writes and raises `LedgerError` for a bad record. It writes each record as one complete line under a POSIX file lock where one is available, drops a partial last line left by an interrupted append, and sets the file to mode 0600. Pass `record_id=` (and `at=`) to write a record you queued earlier: a record already stored under that id is returned as stored and not written again, so a host can retry safely. `query` reads under a shared lock and ignores a last line that is not finished yet.
 
 ## Command line
 

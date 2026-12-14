@@ -144,7 +144,7 @@ def ledger_path(path):
     return Path(path).resolve().parent.parent/'prompt-intelligence'/'ledger.jsonl'
 
 
-def ledger(path, state, record_type, **fields):
+def ledger(path, state, record_type, *, record_id=None, at=None, **fields):
     """Queue one Prompt Intelligence record in the run state.
 
     Call this before the save that commits the matching state change, then call
@@ -152,7 +152,7 @@ def ledger(path, state, record_type, **fields):
     under its queued id, by the next flush.
     """
     fields = {'source': LEDGER_SOURCE, 'run_id': state['run_id'], **fields}
-    row = pi.validate(record_type, fields)
+    row = pi.validate(record_type, fields, record_id=record_id, at=at)
     state.setdefault('ledger_outbox', []).append({'id': row['id'], 'at': row['at'], 'type': record_type, 'fields': fields})
     return row['id']
 
@@ -205,9 +205,7 @@ def init(request, intent, cwd, endpoint, home=DEFAULT_HOME, previous_run=None):
         if change and change.get('applied'):
             state['previous_learning']={k:change[k] for k in ('skill','new_sha256','pattern','hypothesis','next_test','base_sha256')}
             state['previous_learning']['run_id']=prior['run_id']
-            state['previous_learning']['revision_id']=change.get('revision_record_id') or next(
-                (r['id'] for r in reversed(pi.query(ledger_path(previous_run), type='skill_revision', run_id=prior['run_id'], skill=change['skill']))
-                 if r.get('source')==LEDGER_SOURCE and r.get('new_sha256')==change['new_sha256']), None)
+            state['previous_learning']['revision_id']=link_previous_revision(path,state,Path(previous_run),prior,change)
             skill = change['skill']
             state['previous_learning']['version_matches'] = (
                 skill in state['skills']
@@ -220,6 +218,28 @@ def init(request, intent, cwd, endpoint, home=DEFAULT_HOME, previous_run=None):
     save(path,state)
     flush_ledger(path, state)
     return path
+
+
+def link_previous_revision(path,state,previous_run,prior,change):
+    """Make sure this run's ledger holds the adopted revision a later outcome will point to.
+
+    The previous run may have used another CMEM_BUILD_HOME, or predate the ledger.
+    Copy its revision record under the same id, or record the adoption from the
+    previous run's saved learning.
+    """
+    rid=change.get('revision_record_id')
+    def matches(r):
+        return (r['id']==rid if rid else (r.get('source')==LEDGER_SOURCE and r.get('run_id')==prior['run_id']
+                                          and r.get('new_sha256')==change['new_sha256']))
+    found=next((r for source in (ledger_path(path),ledger_path(previous_run))
+                for r in reversed(pi.query(source,type='skill_revision',skill=change['skill'])) if matches(r)),None)
+    if found:
+        fields={k:v for k,v in found.items() if k not in ('schema','id','at','type')}
+        return ledger(path,state,'skill_revision',record_id=found['id'],at=found['at'],**fields)
+    return ledger(path,state,'skill_revision',record_id=rid or f"{LEDGER_SOURCE}:{prior['run_id']}:{change['skill']}:{change['new_sha256'][:16]}",
+                  at=change.get('applied_at'),run_id=prior['run_id'],skill=change['skill'],base_sha256=change['base_sha256'],
+                  new_sha256=change['new_sha256'],pattern=change['pattern'],next_test=change['next_test'],
+                  note='Recorded from the previous run\'s saved learning when its ledger record was not found.')
 
 
 def intents(state):
@@ -316,7 +336,15 @@ def record_checkpoint(path,state,obj):
     return ref
 
 
-def record_result(path,state,obj):
+def live_interventions(state):
+    """Interventions from live reviews since the in-flight dispatch."""
+    ids=[e['id'] for e in state['events']]
+    start=ids.index(state['inflight']) if state.get('inflight') in ids else len(ids)
+    return [e for e in state['events'][start:] if e['kind']=='intervention'
+            and (find_event(state,e.get('review')) or {}).get('review_type')=='live']
+
+
+def record_result(path,state,obj,deferred=()):
     if state['pending'] or state['status']!='active' or not state.get('inflight'):
         raise ValueError('Result needs an active dispatch and no pending review.')
     stage=current_stage(state)
@@ -337,9 +365,16 @@ def record_result(path,state,obj):
         body = f'# {stage} — {status}\n\n{summary}\n\nEvidence: '+', '.join(refs)+'\n'
     atomic(artifact, body)
     ref=event(state,'stage-result',stage=stage,attempt=state['attempt'],status=status,summary=summary,evidence=refs,artifact=str(artifact.relative_to(path)),intent_version=state['intent_versions'][-1]['version'], **artifact_metadata)
+    # Final disposition of each live correction: applied in this attempt only if it was
+    # delivered and the agent acknowledged all steering; otherwise carried into the next attempt.
+    acknowledged=obj.get('steering_applied') is True
+    for iv in live_interventions(state):
+        ledger(path,state,'intervention',stage=iv['stage'],message=iv['message'],intervention_event=iv['id'],
+               delivery='applied' if acknowledged and iv['id'] not in deferred else 'next-attempt')
     state['inflight']=None
     state['pending']={'type':'stage','ref':ref,'stage':stage}
     save(path,state)
+    flush_ledger(path,state)
     return ref
 
 
@@ -542,7 +577,7 @@ def run_agent(path,state,agent,reviewer,timeout,review_timeout,live_budget):
                     break
         finally: lines.put((monotonic(),None))
     threading.Thread(target=read_lines,daemon=True).start()
-    result=None; checked=0; seen=set(); corrections=[]; live_interventions=[]
+    result=None; checked=0; seen=set(); corrections=[]; deferred=set()
     try:
         proc.stdin.write(json.dumps(start)+'\n'); proc.stdin.flush()
         while True:
@@ -579,6 +614,8 @@ def run_agent(path,state,agent,reviewer,timeout,review_timeout,live_budget):
             record_checkpoint(path,state,obj); checked+=1
             try:
                 correction=apply_review(path,state,invoke(reviewer,review_payload(path,state),state['cwd'],review_timeout))
+            except pi.LedgerError:
+                raise  # a storage failure, not an unavailable reviewer; the queued record stays in the outbox
             except (ValueError,RuntimeError,subprocess.TimeoutExpired) as err:
                 event(state,'live-review-unavailable',source=state['pending']['ref'],reason=str(err)[:500]); state['pending']=None; save(path,state); continue
             if correction:
@@ -588,7 +625,7 @@ def run_agent(path,state,agent,reviewer,timeout,review_timeout,live_budget):
                     event(state,'steering-sent',stage=current_stage(state),message=correction);delivery='sent'
                 except (BrokenPipeError,OSError):
                     event(state,'steering-deferred',stage=current_stage(state),message=correction);delivery='deferred'
-                live_interventions.append((state['steering'][-1]['id'],correction))
+                    deferred.add(state['steering'][-1]['id'])
                 ledger(path,state,'intervention',stage=current_stage(state),message=correction,
                        intervention_event=state['steering'][-1]['id'],delivery=delivery)
                 save(path,state)
@@ -603,13 +640,7 @@ def run_agent(path,state,agent,reviewer,timeout,review_timeout,live_budget):
             notice = '\nLive correction remains to be addressed at the next safe checkpoint.'
             if len(summary) + len(notice) <= MAX_SUMMARY_CHARS:
                 result['summary'] = summary + notice
-        # Final disposition of each live correction: applied in this attempt, or carried into the next one.
-        applied=result.get('steering_applied') is True
-        for intervention_event,message in live_interventions:
-            ledger(path,state,'intervention',stage=current_stage(state),message=message,
-                   intervention_event=intervention_event,delivery='applied' if applied else 'next-attempt')
-        record_result(path,state,result)
-        flush_ledger(path,state)
+        record_result(path,state,result,deferred)
         automated_review(path,state,reviewer,review_timeout,'stage')
     finally:
         if proc.poll() is None:
@@ -640,11 +671,15 @@ def learning_payload(path,state):
 
 def ledger_history(path,state):
     executed=[n for n in STAGES if any(x['kind']=='dispatch' and x.get('stage')==n for x in state['events'])]
+    def this_run(r):
+        return r.get('source')==LEDGER_SOURCE and r.get('run_id')==state['run_id']
     rows={}
     for name in executed:
         history=pi.skill_history(ledger_path(path),name,5)
-        for key in ('proposals','revisions'):
-            history[key]=[r for r in history[key] if r.get('run_id')!=state['run_id']]
+        history['proposals']=[r for r in history['proposals'] if not this_run(r)]
+        history['revisions']=[r for r in history['revisions'] if not this_run(r)]
+        kept={r['id'] for r in history['revisions']}
+        history['outcomes']=[o for o in history['outcomes'] if o.get('revision_id') in kept and not this_run(o)]
         rows[name]=history
     return rows
 
