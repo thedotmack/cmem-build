@@ -19,10 +19,14 @@ from pathlib import Path
 import time
 import uuid
 
-try:  # POSIX advisory lock; other platforms append without it.
+try:  # POSIX advisory lock
     import fcntl
 except ImportError:  # pragma: no cover - Windows
     fcntl = None
+try:  # Windows byte-range lock; the OS releases it when the process exits
+    import msvcrt
+except ImportError:
+    msvcrt = None
 
 SCHEMA = 1
 SKILL_PATH = Path(__file__).resolve().parent / 'skills' / 'prompt-intelligence' / 'SKILL.md'
@@ -117,6 +121,8 @@ def validate(record_type: str, fields: dict, *, record_id: str | None = None, at
         missing = [k for k in ('skill', 'base_sha256', 'new_sha256') if not fields.get(k)]
         if missing:
             raise LedgerError(f'A proposed revision needs: {", ".join(missing)}.')
+        _text(fields['base_sha256'], 'base_sha256')
+        _text(fields['new_sha256'], 'new_sha256')
     if 'evidence_ids' in fields and (not isinstance(fields['evidence_ids'], list)
                                      or not all(isinstance(x, str) for x in fields['evidence_ids'])):
         raise LedgerError('evidence_ids must be a list of strings.')
@@ -178,7 +184,11 @@ def _stored(fd, record_id):
 
 @contextlib.contextmanager
 def _locked(path, fd, exclusive):
-    """Hold the ledger lock: flock where available, otherwise a sidecar lock file."""
+    """Hold the ledger lock. The OS releases it if the process dies, so no lock goes stale.
+
+    POSIX uses flock (shared for readers). Windows locks the first byte of a
+    sidecar file with msvcrt, exclusively for readers and writers alike.
+    """
     if fcntl:
         fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
         try:
@@ -186,21 +196,27 @@ def _locked(path, fd, exclusive):
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
         return
-    lock = Path(str(path) + '.lock')  # pragma: no cover - non-POSIX hosts
-    deadline = time.monotonic() + 30
-    while True:
-        try:
-            lock_fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            break
-        except FileExistsError:
-            if time.monotonic() > deadline:
-                raise LedgerError(f'Timed out waiting for {lock}. Remove it if no writer is running.')
-            time.sleep(0.05)
+    if not msvcrt:
+        raise LedgerError('No file lock is available on this platform.')
+    lock_fd = os.open(str(path) + '.lock', os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        yield
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                os.lseek(lock_fd, 0, os.SEEK_SET)
+                msvcrt.locking(lock_fd, msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise LedgerError(f'Timed out waiting for the ledger lock on {path}.')
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            os.lseek(lock_fd, 0, os.SEEK_SET)
+            msvcrt.locking(lock_fd, msvcrt.LK_UNLCK, 1)
     finally:
         os.close(lock_fd)
-        lock.unlink(missing_ok=True)
 
 
 def record(ledger, record_type: str, *, record_id: str | None = None, at: str | None = None, **fields) -> dict:
@@ -224,6 +240,7 @@ def record(ledger, record_type: str, *, record_id: str | None = None, at: str | 
             if record_id is not None:
                 stored = _stored(fd, record_id)
                 if stored is not None:
+                    os.fsync(fd)  # an earlier attempt may have written the line but failed to sync it
                     return stored
             os.lseek(fd, 0, os.SEEK_END)
             _write_all(fd, line)

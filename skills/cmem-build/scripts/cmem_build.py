@@ -227,11 +227,11 @@ def link_previous_revision(path,state,previous_run,prior,change):
     Copy its revision record under the same id, or record the adoption from the
     previous run's saved learning.
     """
-    rid=change.get('revision_record_id')
+    rid=change.get('revision_record_id') or change.get('revision_id')
     def matches(r):
         return (r['id']==rid if rid else (r.get('source')==LEDGER_SOURCE and r.get('run_id')==prior['run_id']
                                           and r.get('new_sha256')==change['new_sha256']))
-    found=next((r for source in (ledger_path(path),ledger_path(previous_run))
+    found=next((r for source in (ledger_path(path),*([ledger_path(previous_run)] if previous_run else []))
                 for r in reversed(pi.query(source,type='skill_revision',skill=change['skill'])) if matches(r)),None)
     if found:
         fields={k:v for k,v in found.items() if k not in ('schema','id','at','type')}
@@ -344,9 +344,31 @@ def live_interventions(state):
             and (find_event(state,e.get('review')) or {}).get('review_type')=='live']
 
 
+def steering_dispositions(state,obj,deferred=()):
+    """Pair each live correction of this attempt with whether the agent applied it.
+
+    steering_applied is true when the agent applied every correction it received,
+    or a list of the intervention event IDs it applied. A deferred correction
+    never reached the agent, so it is not applied.
+    """
+    ack=obj.get('steering_applied')
+    if ack is not None and ack is not True and ack is not False and not (isinstance(ack,list) and all(isinstance(x,str) for x in ack)):
+        raise ValueError('steering_applied must be true, false or a list of intervention event IDs.')
+    return [(iv,iv['id'] not in deferred and (ack is True or (isinstance(ack,list) and iv['id'] in ack)))
+            for iv in live_interventions(state)]
+
+
 def record_result(path,state,obj,deferred=()):
     if state['pending'] or state['status']!='active' or not state.get('inflight'):
         raise ValueError('Result needs an active dispatch and no pending review.')
+    outstanding=[iv for iv,applied in steering_dispositions(state,obj,deferred) if not applied]
+    if outstanding and obj.get('status')=='complete':
+        # A correction the agent did not apply is carried into the next attempt of this stage.
+        obj=dict(obj,status='continue')
+        summary=clean_text(obj.get('summary'),'summary',strip=False)
+        notice='\nLive correction remains to be addressed at the next safe checkpoint.'
+        if len(summary)+len(notice)<=MAX_SUMMARY_CHARS:
+            obj['summary']=summary+notice
     stage=current_stage(state)
     status=obj.get('status')
     if status not in ('complete','continue','blocked'):
@@ -367,10 +389,9 @@ def record_result(path,state,obj,deferred=()):
     ref=event(state,'stage-result',stage=stage,attempt=state['attempt'],status=status,summary=summary,evidence=refs,artifact=str(artifact.relative_to(path)),intent_version=state['intent_versions'][-1]['version'], **artifact_metadata)
     # Final disposition of each live correction: applied in this attempt only if it was
     # delivered and the agent acknowledged all steering; otherwise carried into the next attempt.
-    acknowledged=obj.get('steering_applied') is True
-    for iv in live_interventions(state):
+    for iv,applied in steering_dispositions(state,obj,deferred):
         ledger(path,state,'intervention',stage=iv['stage'],message=iv['message'],intervention_event=iv['id'],
-               delivery='applied' if acknowledged and iv['id'] not in deferred else 'next-attempt')
+               delivery='applied' if applied else 'next-attempt')
     state['inflight']=None
     state['pending']={'type':'stage','ref':ref,'stage':stage}
     save(path,state)
@@ -633,13 +654,7 @@ def run_agent(path,state,agent,reviewer,timeout,review_timeout,live_budget):
         proc.stdin.close()
         rc=proc.wait(timeout=max(1,deadline-monotonic()))
         if rc or result is None: raise RuntimeError(f'Agent exited {rc} without a successful receipt.')
-        # A cooperative adapter must acknowledge steering; otherwise route it through the next attempt.
-        if corrections and result.get('steering_applied') is not True and result.get('status')=='complete':
-            result['status'] = 'continue'
-            summary = clean_text(result.get('summary'), 'summary', strip=False)
-            notice = '\nLive correction remains to be addressed at the next safe checkpoint.'
-            if len(summary) + len(notice) <= MAX_SUMMARY_CHARS:
-                result['summary'] = summary + notice
+        # A cooperative adapter must acknowledge steering; record_result routes anything unapplied to the next attempt.
         record_result(path,state,result,deferred)
         automated_review(path,state,reviewer,review_timeout,'stage')
     finally:
@@ -746,7 +761,10 @@ def record_learning(path,state,answer):
     ledger(path,state,'learning_proposal',decision=record['decision'],reason=record['reason'],evidence_ids=record['evidence_ids'],
            pattern=record['pattern'],hypothesis=record['hypothesis'],next_test=record['next_test'],alternative=record['alternative'],**optional)
     prior=record.get('prior_assessment')
-    revision_id=(state.get('previous_learning') or {}).get('revision_id')
+    revision_id=None
+    if prior:
+        revision_id=state['previous_learning'].get('revision_id') or link_previous_revision(
+            path,state,None,{'run_id':state['previous_learning']['run_id']},state['previous_learning'])
     if prior and revision_id:
         ledger(path,state,'revision_outcome',revision_id=revision_id,revision_run_id=prior['run_id'],skill=state['previous_learning']['skill'],
                new_sha256=state['previous_learning']['new_sha256'],status=prior['status'],reason=prior['reason'],
@@ -882,8 +900,8 @@ def main(argv=None):
                 event(state,'paused',reason='Attempt budget reached; run again to continue.');save(path,state)
             if state['status']=='endpoint-reached' and state['learning'] is None and any(x['kind']=='stage-result' for x in state['events']):
                 try: automated_review(path,state,reviewer,a.review_timeout,'learning')
-                except ReviewRejected:
-                    raise
+                except (ReviewRejected,pi.LedgerError):
+                    raise  # a rejected review or a storage failure is not an unavailable reviewer
                 except (ValueError,RuntimeError,subprocess.TimeoutExpired) as e:
                     event(state,'learning-unavailable',reason=str(e)[:500]);save(path,state)
             out=report(state)
