@@ -51,6 +51,14 @@ def review_receipt(mode, payload):
              "reason": "The fixture provides planning evidence."}
             for intent in payload.get("intentions", [])
         ]
+    steer = os.environ.get("FAKE_CODEX_LIVE_STEER")
+    marker = Path(__file__).parent / "steered"
+    if mode == "live" and steer and not marker.exists():
+        marker.touch()  # steer once
+        return {"decision": "steer", "reason": "Synthetic drift.", "message": steer, "assessments": []}
+    if mode == "stage" and payload.get("event", {}).get("status", "complete") != "complete":
+        return {"decision": "revise", "reason": "Unfinished.", "message": "Finish the outstanding correction.",
+                "assessments": assessments}
     return {"decision": "accept" if mode == "stage" else "observe", "reason": "Synthetic review.",
             "message": "", "assessments": assessments}
 
@@ -83,6 +91,14 @@ def main():
         result = {"status": "complete", "summary": "Synthetic stage completed.", "artifact": None, "evidence": [
             {"kind": "document", "ref": "fixture:plan", "description": "Synthetic planning evidence."}
         ]}
+        if os.environ.get("FAKE_CODEX_ACK_STEERING"):
+            # Acknowledge every correction the prompt carried, plus an ID the prompt never showed.
+            context = prompt.split("\n# Current build context\n", 1)[1]
+            carried = [s["id"] for s in json.JSONDecoder().raw_decode(context)[0]["steering"]]
+            result["steering_applied"] = carried + ["never-delivered"]
+            invocation["carried"] = carried
+            with (directory / "invocations.jsonl").open("a", encoding="utf-8") as log:
+                print(json.dumps({"mode": "ack", "carried": carried}), file=log)
         if artifacts_file.exists():
             assert "artifact" in fields, "Agent schema must support the artifact field"
             result["artifact"] = json.loads(artifacts_file.read_text(encoding="utf-8"))[invocation["stage"]]

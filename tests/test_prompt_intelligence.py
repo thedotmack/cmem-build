@@ -514,6 +514,90 @@ class RunnerLedgerTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'No unapplied proposal'):
                     runner.adopt(path, runner.load(path), src)
 
+    def test_codex_adapter_acknowledges_only_corrections_its_prompt_carried(self):
+        sys.path.insert(0, str(ROOT / 'tests'))
+        from fake_codex import fake_codex
+        adapter = [sys.executable, str(ROOT / 'skills/cmem-build/scripts/codex_adapter.py')]
+        path, _ = self.start()
+        change = {'type': 'item.completed', 'item': {'type': 'file_change', 'id': 'f1', 'changes': [{'path': 'notes.md', 'kind': 'add'}]}}
+        with fake_codex(self.root, [change], FAKE_CODEX_LIVE_STEER='Cite the source.', FAKE_CODEX_ACK_STEERING='1') as log:
+            p = subprocess.run([sys.executable, str(SCRIPT), 'run', str(path), '--agent', json.dumps(adapter + ['agent']),
+                                '--reviewer', json.dumps(adapter + ['reviewer']), '--timeout', '60', '--review-timeout', '60'],
+                               capture_output=True, text=True, timeout=180)
+            carried = [json.loads(line)['carried'] for line in log.read_text(encoding='utf-8').splitlines()
+                       if json.loads(line)['mode'] == 'ack']
+        self.assertEqual(p.returncode, 0, p.stderr)
+        state = runner.load(path)
+        kinds = {e['id']: runner.find_event(state, e['review'])['review_type'] for e in state['events'] if e['kind'] == 'intervention'}
+        live = [i for i, k in kinds.items() if k == 'live']
+        stage = [i for i, k in kinds.items() if k == 'stage']
+        self.assertEqual((len(live), len(stage)), (1, 1))
+        # Attempt 1 never showed Codex the live correction; attempt 2's prompt carried it and the stage correction.
+        self.assertEqual(carried, [[], [live[0], stage[0]]])
+        rows = [(r['intervention_event'], r['delivery']) for r in pi.query(runner.ledger_path(path), type='intervention')]
+        self.assertEqual([d for i, d in rows if i == live[0]][-2:], ['next-attempt', 'applied'])
+        self.assertEqual([d for i, d in rows if i == stage[0]], ['next-attempt', 'applied'])
+        self.assertNotIn('never-delivered', [i for i, _ in rows])
+        self.assertTrue(all(s.get('applied') for s in state['steering']))
+        self.assertEqual(state['status'], 'endpoint-reached')
+
+    def proposal(self, path, state, new_text):
+        runner.record_learning(path, state, {
+            'decision': 'propose', 'skill': 'research', 'new_text': new_text, 'reason': 'Fixture.',
+            'alternative': 'Unknown.', 'next_test': 'Compare outcomes.', 'instruction_excerpt': 'Use fresh agents',
+            'evidence_ids': [state['results'][0]['result']], 'pillar_check': {'status': 'pass', 'reason': 'Fixture.'}})
+
+    def test_legacy_crlf_adoption_recovers_after_a_failed_save(self):
+        path, state = self.start()
+        state.pop('pillars_sha256'); runner.save(path, state)  # a run from before pillar snapshots
+        self.finish_stage(path, state)
+        skill = runner.read_skill(path, 'research', state)
+        revised = skill.replace('\n', '\r\n') + 'Cite the observed outcome.\r\n'
+        self.proposal(path, state, revised)
+        src = self.root / 'src'; (src / 'research').mkdir(parents=True)
+        target = src / 'research' / 'SKILL.md'
+        target.write_text(skill, encoding='utf-8', newline='')
+        real_save, calls = runner.save, []
+        def flaky(p, s):
+            calls.append(1)
+            if len(calls) == 2:
+                raise OSError('disk full')
+            return real_save(p, s)
+        with patch.object(runner, 'save', side_effect=flaky), self.assertRaisesRegex(OSError, 'disk full'):
+            runner.adopt(path, runner.load(path), src)
+        written = target.read_bytes()
+        self.assertEqual(written, runner.load(path)['learning']['after'].encode('utf-8'))
+        self.assertIn(b'\r\n', written)
+        runner.adopt(path, runner.load(path), src)
+        learning = runner.load(path)['learning']
+        self.assertTrue(learning['applied'])
+        revisions = pi.query(runner.ledger_path(path), type='skill_revision', run_id=runner.load(path)['run_id'])
+        self.assertEqual([r['id'] for r in revisions], [learning['revision_record_id']])
+
+    def test_retry_repairs_learning_receipt_after_a_failed_write(self):
+        path, state = self.start()
+        self.finish_stage(path, state)
+        skill = runner.read_skill(path, 'research', state)
+        self.proposal(path, state, skill + '\nCite the observed outcome.\n')
+        src = self.root / 'src'; (src / 'research').mkdir(parents=True)
+        (src / 'research' / 'SKILL.md').write_text(skill, encoding='utf-8', newline='')
+        real_atomic = runner.atomic
+        def failing(p, text):
+            if Path(p).name == 'learning.json':
+                raise OSError('disk full')
+            return real_atomic(p, text)
+        with patch.object(runner, 'atomic', side_effect=failing), self.assertRaisesRegex(OSError, 'disk full'):
+            runner.adopt(path, runner.load(path), src)
+        self.assertFalse(json.loads((path / 'learning.json').read_text(encoding='utf-8'))['applied'])
+        p = subprocess.run([sys.executable, str(SCRIPT), 'apply', str(path), '--skill-root', str(src), '--approve'], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        receipt = json.loads((path / 'learning.json').read_text(encoding='utf-8'))
+        self.assertTrue(receipt['applied'])
+        revisions = pi.query(runner.ledger_path(path), type='skill_revision', run_id=runner.load(path)['run_id'])
+        self.assertEqual([r['id'] for r in revisions], [receipt['revision_record_id']])
+        with self.assertRaisesRegex(ValueError, 'No unapplied proposal'):
+            runner.adopt(path, runner.load(path), src)
+
     def test_outcome_recorded_when_the_assessing_run_predates_revision_ids(self):
         earlier = self.adopted_run(self.root / 'home')
         later = runner.init(self.root / 'request.md', self.root / 'intent.md', self.root, 'research', self.root / 'home', earlier)

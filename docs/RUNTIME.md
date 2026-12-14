@@ -27,7 +27,7 @@ Each reviewer invocation has a 1200-second timeout. Set `CMEM_BUILD_REVIEW_TIMEO
 
 Endpoint choices: `research`, `make-plan`, `do`, `babysit`, `release`, `childhood`. Start with the agreed idea and Intent Spec; the six execution stages run in order, with proportional discovery and reuse of prior evidence. The runner does not force a user into a new human approval step if the endpoint is clear.
 
-Codex emits events while working; the observer can run on those events. `codex exec` cannot accept an arbitrary mid-turn correction. The runner therefore carries a detected correction into the next fresh stage attempt, even if the agent reported complete. It does not falsely claim mid-tool steering. A cooperative bidirectional host can accept steering on its live input stream. The runner does not currently cancel an in-flight tool action.
+Codex emits events while working; the observer can run on those events. `codex exec` cannot accept an arbitrary mid-turn correction. The runner therefore carries a detected correction into the next fresh stage attempt, even if the agent reported complete. It does not falsely claim mid-tool steering. Codex reports in `steering_applied` the IDs of corrections its prompt carried that it applied; the adapter drops any other ID, so a live correction Codex never saw stays outstanding. A cooperative bidirectional host can accept steering on its live input stream. The runner does not currently cancel an in-flight tool action.
 
 ## Native host / checkpoint mode
 
