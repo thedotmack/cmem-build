@@ -336,6 +336,31 @@ class RuntimeTest(unittest.TestCase):
                                      'evidence_ids': refs, 'prior_assessment': assessment})
         self.assertEqual(followup['prior_assessment']['status'], 'improved')
 
+    def test_previous_run_uses_adopting_runs_newline_contract(self):
+        skills = shutil.copytree(b.SKILLS, self.root / 'skills')
+        target = skills / 'research' / 'SKILL.md'
+        original = target.read_text(encoding='utf-8')
+        revised = original + '\nCite the observed outcome.\n'
+        with patch.object(b, 'SKILLS', skills):
+            for legacy in (True, False):
+                target.write_bytes(original.encode('utf-8'))
+                prior = self.start('research')
+                if legacy:
+                    legacy_windows_snapshots(self.path, prior)
+                self.stage(prior)
+                b.apply_review(self.path, prior, self.review(prior))
+                b.record_learning(self.path, prior, {
+                    'decision': 'propose', 'skill': 'research', 'new_text': revised,
+                    'reason': 'Fixture review.', 'alternative': 'Unknown.', 'next_test': 'Compare outcomes.',
+                    'instruction_excerpt': 'Use fresh agents', 'evidence_ids': [prior['results'][0]['result']]})
+                b.adopt(self.path, prior, skills)
+                crlf = target.read_bytes().replace(b'\n', b'\r\n')
+                for edit in (b'', b'Additional instruction.\r\n'):
+                    with self.subTest(legacy=legacy, edit=edit):
+                        target.write_bytes(crlf + edit)
+                        path = b.init(self.req, self.intent, self.root, 'research', self.root / 'home', self.path)
+                        self.assertEqual(b.load(path)['previous_learning']['version_matches'], legacy and not edit)
+
     def test_manual_learning_and_apply_require_a_pass_for_the_exact_text(self):
         state = self.start('research')
         self.stage(state)

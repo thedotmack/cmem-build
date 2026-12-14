@@ -79,7 +79,7 @@ One learning decision per terminal run, no automatic rewrite during execution. T
 
 Learning decisions must cite at least one relevant event ID from `history`. A blocked stage receipt or an intervention can support the decision. The runner rejects revisions that change only line endings or leading or trailing whitespace.
 
-When the run has pillars, a proposal from either learning input path must include the reviewer’s `pillar_check` with `status` set to `pass` and a nonblank `reason` for the full `new_text`. Return `unchanged` if no compliant revision is justified. The runner binds the check to the SHA-256 of those exact UTF-8 bytes. Adoption requires a passing check with a matching digest, including for previously saved proposals. The next run preserves line endings when it snapshots the skill for comparison with `--previous-run`.
+When the run has pillars, a proposal from either learning input path must include the reviewer’s `pillar_check` with `status` set to `pass` and a nonblank `reason` for the full `new_text`. Return `unchanged` if no compliant revision is justified. The runner binds the check to the SHA-256 of those exact UTF-8 bytes. Adoption requires a passing check with a matching digest, including for previously saved proposals.
 
 Inspect the proposal, then explicitly adopt it into a source checkout:
 
@@ -87,7 +87,7 @@ Inspect the proposal, then explicitly adopt it into a source checkout:
 python3 "$RUNNER" apply "$RUN" --skill-root "$ROOT/skills" --approve
 ```
 
-The runner verifies skill snapshots, saved dispatch prompts and the target skill for `apply` against their recorded hashes. Legacy runs whose state lacks the `pillars_sha256` key normalize line endings to LF for these checks. New runs verify exact UTF-8 bytes, including runs initialized without a pillars file.
+The runner verifies skill snapshots, saved dispatch prompts and the target skill for `apply` against their recorded hashes. Legacy runs whose state lacks the `pillars_sha256` key normalize line endings to LF for these checks. New runs verify exact UTF-8 bytes, including runs initialized without a pillars file. With `--previous-run`, the runner compares the new skill snapshot to the adopted revision using the previous run’s hash rules.
 
 A stale base hash, changed identity, duplicate adoption or protected skill target is rejected. Git review, tests, commit and versioned plugin release remain normal maintainer actions. A new run uses the new source; existing runs keep their snapshots. Pass `--previous-run /path/to/prior/run` when initializing a comparable build to link the adopted revision and its next test. The terminal reviewer must assess improvement, regression, inconclusive evidence or non-comparability; the runtime checks that the adopted version actually ran before allowing an improvement/regression claim. A regression can motivate a new proposal restoring prior wording. This is evidence-linked learning, not automatic publication or a guarantee of causality. Keep previous skill versions in Git. Do not publish private evidence or traces.
 

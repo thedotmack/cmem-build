@@ -158,7 +158,11 @@ def init(request, intent, cwd, endpoint, home=DEFAULT_HOME, previous_run=None):
         if change and change.get('applied'):
             state['previous_learning']={k:change[k] for k in ('skill','new_sha256','pattern','hypothesis','next_test','base_sha256')}
             state['previous_learning']['run_id']=prior['run_id']
-            state['previous_learning']['version_matches']=state['skills'].get(change['skill'])==change['new_sha256']
+            skill = change['skill']
+            state['previous_learning']['version_matches'] = (
+                skill in state['skills']
+                and digest(read_hashed_text(path / 'skills' / f'{skill}.md', prior)) == change['new_sha256']
+            )
         else:
             raise ValueError('Previous run must contain an adopted skill revision.')
     event(state, 'initialized', request_sha256=digest(original), endpoint=endpoint)
