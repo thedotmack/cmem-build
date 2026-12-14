@@ -20,10 +20,12 @@ Record what the audit checked, its findings and any correction with the change.
 
 ## Open items
 
-[Issue #19](https://github.com/thedotmack/cmem-build/issues/19) tracks the remaining open items for Pillar 2.
+[Issue #19](https://github.com/thedotmack/cmem-build/issues/19) tracked these items for Pillar 2.
 
 Resolved: the [build skill](skills/cmem-build/SKILL.md) now names Claude-Mem as the required engine running underneath and no longer uses `work_state_write` and `work_state_read` as a tracker. The [runtime guide](docs/RUNTIME.md) now says Claude-Mem is required and already running in the host, and that no other service is added.
 
 Resolved: `prior_results`, `steering`, reviews and assessments are the run's Prompt Intelligence ledger, and the [`prompt_intelligence` package](prompt_intelligence/README.md) persists that ledger across runs. None of it copies Claude-Mem's observations or session context.
 
-1. Whether a fresh `codex exec` stage subagent starts with Claude-Mem timelines depends on the host’s installation.
+Resolved: before a run dispatches a stage (`run` and `prepare`), the runner checks that Claude-Mem is running and that its timeline reaches stage agents on the named host. For Codex, it checks that Claude-Mem's SessionStart and SubagentStart hooks are registered and trusted. If the check fails, the runner stops with the fix and starts no stage. See [Claude-Mem readiness](docs/RUNTIME.md#claude-mem-readiness).
+
+No open items remain for Pillar 2.

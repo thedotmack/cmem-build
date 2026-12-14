@@ -19,7 +19,7 @@ ADAPTER="$ROOT/skills/cmem-build/scripts/codex_adapter.py"
 # request.md = original human request and relevant clarifications
 # intent.md = agreed Markdown bullets
 RUN=$(python3 "$RUNNER" init --request request.md --intent intent.md --cwd /path/to/target --endpoint childhood)
-python3 "$RUNNER" run "$RUN" --agent "python3 '$ADAPTER' agent" --reviewer "python3 '$ADAPTER' reviewer"
+python3 "$RUNNER" run "$RUN" --claude-mem-host codex --agent "python3 '$ADAPTER' agent" --reviewer "python3 '$ADAPTER' reviewer"
 python3 "$RUNNER" status "$RUN"
 ```
 
@@ -31,7 +31,7 @@ Codex emits events while working; the observer can run on those events. `codex e
 
 ## Native host / checkpoint mode
 
-1. `prepare RUN` saves the exact task prompt and prints the stage request. Dispatch a fresh native agent with that prompt.
+1. `prepare RUN --claude-mem-host <host>` checks [Claude-Mem readiness](#claude-mem-readiness), saves the exact task prompt and prints the stage request. Dispatch a fresh native agent with that prompt.
 2. On a meaningful host event, `checkpoint RUN --input event.json`. On stage return, `finish RUN --input result.json`.
 3. `review-input RUN` returns an evidence-grounded reviewer prompt. Dispatch it to a separate fresh agent. Save its JSON decision and call `review RUN --input decision.json`. Deliver any returned correction to the active agent if supported, otherwise use it at the next safe handoff. Only independent review can advance the stage.
 4. When the authorized endpoint has been reached (or a blocked run is deliberately closed), use `learn RUN --reviewer '<trusted independent reviewer command>'` or provide a fresh reviewer's JSON via `learn RUN --input learning.json`.
@@ -70,6 +70,20 @@ Live calls are bounded (default three per attempt) and deduplicate identical mat
 ## Claude-Mem underneath
 
 Claude-Mem is required. It is already running in the host, records observations on its own, supplies timelines to each stage and subagent, and carries session context from one session to the next. CMEM Build does not write observations to Claude-Mem, mirror checkpoints into it, or copy Claude-Mem's observations or session context into its own files. No service other than Claude-Mem is added.
+
+## Claude-Mem readiness
+
+Before `run` dispatches its first stage, and on every `prepare`, the runner checks that Claude-Mem is running and that its timeline reaches stage agents on the host. Name the host with `--claude-mem-host` or `CMEM_BUILD_CLAUDE_MEM_HOST`. If no host is named or any check fails, the runner prints what is missing and how to fix it, exits with an error and starts no stage. It records the passing check as a `claude-mem-ready` event with the host, worker version and the context's SHA-256 and length. It doesn't record the timeline text. The check asks Claude-Mem for the same SessionStart context a new session gets. It never sends observations to Claude-Mem.
+
+| Host | What the runner checks |
+| --- | --- |
+| `codex` | The worker answers `/api/health`. In `$CODEX_HOME` (default `~/.codex`), `config.toml` enables hooks, and `hooks.json` has Claude-Mem's `hook codex context` (SessionStart, root threads) and `hook codex subagent-context` (SubagentStart, fresh subagents) hooks, each with a trust entry. The SessionStart hook's launcher returns a Claude-Mem context for the target directory. |
+| `claude-code` | The worker answers `/api/health`. The `claude-mem` plugin is enabled in Claude Code's `settings.json`, and `claude-mem hook claude-code context` returns a Claude-Mem context. |
+| `command` | The worker answers `/api/health`, and `--claude-mem-probe` (or `CMEM_BUILD_CLAUDE_MEM_PROBE`) gets the SessionStart request JSON on stdin and prints the context the host injects. Use this for any other host. |
+
+The worker address comes from `CLAUDE_MEM_WORKER_URL`, then the port in Claude-Mem's `worker.pid` or `CLAUDE_MEM_WORKER_PORT` setting under `CLAUDE_MEM_DATA_DIR` (default `~/.claude-mem`). A new project passes with `timeline: empty-project` until Claude-Mem has observed one session there.
+
+To set up Codex, use Claude-Mem's normal installer, `npx claude-mem install --ide codex-cli`. Then open interactive Codex once and trust the claude-mem hooks with `/hooks`, because `codex exec` skips untrusted hooks. The runner checks that a trust entry exists. Codex itself still verifies the trusted hash.
 
 ## Prompt Intelligence ledger
 

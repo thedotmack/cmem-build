@@ -322,7 +322,7 @@ def claude_code_launcher(host):
 
 
 def probe_timeline(host, args, cwd, env=None, timeout=30):
-    """Ask Claude-Mem for the SessionStart context this host would inject. Read-only for Claude-Mem."""
+    """Ask Claude-Mem for the SessionStart context this host would inject, as a new session does."""
     request = json.dumps({'session_id': f'cmem-build-readiness-{uuid.uuid4().hex[:8]}', 'cwd': str(cwd),
                           'hook_event_name': 'SessionStart', 'source': 'startup'})
     try:
@@ -342,7 +342,7 @@ def probe_timeline(host, args, cwd, env=None, timeout=30):
 
 
 def check_claude_mem(host, cwd, probe=None):
-    """Verify Claude-Mem runs and that its timeline reaches stage agents on this host. Never writes to Claude-Mem."""
+    """Verify Claude-Mem runs and that its timeline reaches stage agents on this host. Never sends observations."""
     if host not in CLAUDE_MEM_HOSTS:
         raise not_ready(host or 'unset', 'no host was named, so timeline delivery cannot be checked.',
                         f'pass --claude-mem-host ({"|".join(CLAUDE_MEM_HOSTS)}) or set CMEM_BUILD_CLAUDE_MEM_HOST.')
