@@ -421,10 +421,11 @@ def run_agent(path,state,agent,reviewer,timeout,review_timeout,live_budget):
             if obj.get('kind') not in REVIEW_KINDS: continue
             if signature in seen: continue
             seen.add(signature)
-            if checked>=live_budget:
+            if checked>=live_budget or monotonic()>=deadline:
+                reason='live review budget' if checked>=live_budget else 'agent deadline'
                 summary=clean_text(obj.get('summary'),'summary')
                 refs=record_evidence(state,obj.get('evidence',[]),current_stage(state))
-                event(state,'checkpoint-unreviewed',stage=current_stage(state),summary=summary,evidence=refs,reason='live review budget; retain for stage review')
+                event(state,'checkpoint-unreviewed',stage=current_stage(state),summary=summary,evidence=refs,reason=reason+'; retain for stage review')
                 save(path,state); continue
             record_checkpoint(path,state,obj); checked+=1
             try:

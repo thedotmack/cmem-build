@@ -158,6 +158,31 @@ class RuntimeTest(unittest.TestCase):
         saved = b.load(self.path)
         self.assertIsNotNone(saved['inflight'])
         self.assertFalse(saved['results'])
+
+    def test_slow_live_review_drains_checkpoints_and_times_out_without_receipt(self):
+        state = self.start()
+        lines = b.queue.Queue()
+        for summary in ('First', 'Second'):
+            lines.put((0, json.dumps({'type': 'event', 'kind': 'checkpoint', 'summary': summary})))
+        elapsed = 0
+
+        def review(*args):
+            nonlocal elapsed
+            elapsed += 2
+            return {'decision': 'observe', 'reason': 'Continue.'}
+
+        # Both checkpoints arrived at time zero. The agent still has stdout open.
+        with (patch.object(b.subprocess, 'Popen'),
+              patch.object(b.threading.Thread, 'start'),
+              patch.object(b.queue, 'Queue', return_value=lines),
+              patch.object(b, 'monotonic', side_effect=lambda: elapsed),
+              patch.object(b, 'invoke', side_effect=review) as reviewer):
+            with self.assertRaisesRegex(TimeoutError, 'Stage adapter timed out'):
+                b.run_agent(self.path, state, ['agent'], ['reviewer'], 1, 1200, 2)
+        reviewer.assert_called_once()
+        retained = [e['summary'] for e in b.load(self.path)['events'] if e['kind'] == 'checkpoint-unreviewed']
+        self.assertEqual(retained, ['Second'])
+
     def test_intent_revision_retains_history(self):
         s=self.start();old=b.intents(s)[0]['id'];self.intent.write_text('- Deliver the requested artifact.\n- Verify the new behavior.\n')
         b.revise_intent(self.path,s,self.intent,'Human changed second intention')

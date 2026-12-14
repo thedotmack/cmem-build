@@ -21,7 +21,7 @@ python3 "$RUNNER" run "$RUN" --agent "python3 '$ADAPTER' agent" --reviewer "pyth
 python3 "$RUNNER" status "$RUN"
 ```
 
-Each reviewer invocation has a 1200-second timeout. Set `CMEM_BUILD_REVIEW_TIMEOUT` to change the default, or pass `--review-timeout SECONDS` to `run` or `learn` to override it for that command. The agent’s `--timeout` runs during live reviews. A receipt queued by that deadline remains eligible for stage review.
+Each reviewer invocation has a 1200-second timeout. Set `CMEM_BUILD_REVIEW_TIMEOUT` to change the default, or pass `--review-timeout SECONDS` to `run` or `learn` to override it for that command. The agent’s `--timeout` runs during live reviews. At the deadline, the runner stops starting live reviews, retains checkpoints queued by then, and processes any timely receipt for stage review.
 
 Endpoint choices: `research`, `make-plan`, `do`, `babysit`, `release`, `childhood`. Start with the agreed idea and Intent Spec; the six execution stages run in order, with proportional discovery and reuse of prior evidence. The runner does not force a user into a new human approval step if the endpoint is clear.
 
