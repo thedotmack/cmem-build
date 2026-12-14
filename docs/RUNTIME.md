@@ -42,15 +42,15 @@ Commands are trusted operator configuration, never sourced from agent output. Fo
 
 Start message: `type: start`, `run_id`, `stage`, `attempt`, `dispatch_id`, `cwd`, `prompt` (exact assembled instructions). The agent may emit `type: event`, `kind: observation|checkpoint|artifact|finding|blocked|human-correction`, `summary`, optional `evidence` array. Each evidence item is `{ "kind": "test", "ref": "command or artifact reference", "description": "actual result" }`. The agent ends with one `type: result`, `status: complete|continue|blocked`, `summary`, `evidence`, and optional `steering_applied: true` only if all received steering was applied. Emit `continue` if more work remains. A cooperative adapter reads `type: steer`, `message` on stdin while active and reacts at safe boundaries. It must not wait indefinitely for a message; many events warrant no correction.
 
-The runner saves observations and their evidence without spending a live review. The Codex adapter applies these rules to direct commands and simple shell-wrapped commands.
+The runner saves observations and their evidence without spending a live review. The Codex adapter recognizes these exits in direct commands and simple shell-wrapped commands, skipping leading environment assignments in shell text.
 
 | Exit code | Command |
 | --- | --- |
 | 1 | `grep`, `rg`, `egrep`, `fgrep`, `diff`, `test`, `[` |
 | 2 | `ls` |
-| 127 | Any simple command. The adapter treats this exit code as a missing-helper signal. |
+| 127 | `rtk` (optional helper) |
 
-Within each invocation, the adapter keeps the first Codex item reference for each distinct executable basename and exit code in this table. Other failed commands, including ambiguous compound commands, produce findings eligible for live review.
+Within each invocation, the adapter keeps the first observation for each executable basename and exit code in the table. For other failures with a known basename, the first occurrence produces a finding eligible for live review. Repeats with the same basename and exit code retain their own Codex item references as observations. Failures with an ambiguous command head remain eligible for review each time.
 
 The reviewer is a separate process per invocation: one JSON payload on stdin, one JSON object on stdout, then exit. Live response: `decision: observe|steer`, `reason`, `message` (required if steering), `assessments`. Stage response: `decision: accept|revise|blocked`, `reason`, `message` (required if revising), `assessments`. Each assessment has `intent_id`, `status: unverified|planned|partial|verified|contradicted`, `evidence_ids` (runner event IDs), and `reason`. `accept` requires a current assessment for every intent and a complete agent receipt. Only actual execution evidence can support `verified`; plan coverage is distinct. A reviewer must inspect whether the referenced evidence truly establishes the intent, not simply repeat the agent's assertion. The runner checks structural provenance, not semantic truth.
 

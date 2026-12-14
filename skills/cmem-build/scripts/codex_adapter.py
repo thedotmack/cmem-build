@@ -37,14 +37,16 @@ def emit(value):
 
 # Accept plain words, quotes and escapes. Shell operators, substitutions and
 # redirects can change which operation produced an exit code.
-SIMPLE_COMMAND = re.compile(r"""
+WORD_PART = r"""
     (?:
-        [^'"\\\n;&|()<>`$#]         # ordinary unquoted character
+        [^'"\\ \t\r\n;&|()<>`$#]  # ordinary unquoted word character
       | \\[^\n]                    # escaped character
       | '[^']*'                    # single-quoted literal
       | "(?:[^"\\`$]|\\[^\n]|\$(?="))*"  # a dollar just before the closing quote is literal
-    )*
-""", re.VERBOSE)
+    )
+"""
+SIMPLE_COMMAND = re.compile(rf"(?:{WORD_PART}|[ \t\r])*", re.VERBOSE)
+ENV_ASSIGNMENT = re.compile(rf"[ \t\r]*[A-Za-z_][A-Za-z0-9_]*={WORD_PART}*", re.VERBOSE)
 SHELLS = {'sh', 'bash', 'dash', 'ksh', 'zsh'}
 EXIT_ONE_OBSERVATIONS = {'grep', 'rg', 'egrep', 'fgrep', 'diff', 'test', '['}
 
@@ -54,7 +56,10 @@ def command_head(command):
     if isinstance(command, str):
         if not SIMPLE_COMMAND.fullmatch(command):
             return None
-        command = shlex.split(command)
+        start = 0
+        while assignment := ENV_ASSIGNMENT.match(command, start):
+            start = assignment.end()
+        command = shlex.split(command[start:])
     if not isinstance(command, list) or not command or not all(isinstance(arg, str) for arg in command):
         return None
     head = os.path.basename(command[0])
@@ -65,15 +70,18 @@ def command_head(command):
     return head or None
 
 
-def emit_command_event(item, ref, observed):
+def emit_command_event(item, ref, seen_failures):
     code = item['exit_code']
     head = command_head(item.get('command'))
-    if head and (code == 127 or (head == 'ls' and code == 2)
-                 or (head in EXIT_ONE_OBSERVATIONS and code == 1)):
-        signature = (head, code)
-        if signature in observed:
-            return
-        observed.add(signature)
+    benign = ((head == 'rtk' and code == 127) or (head == 'ls' and code == 2)
+              or (head in EXIT_ONE_OBSERVATIONS and code == 1))
+    signature = (head, code)
+    repeated = signature in seen_failures
+    if benign and repeated:
+        return
+    if head:
+        seen_failures.add(signature)
+    if benign or repeated:
         kind = 'observation'
         summary = f'{head} exited with code {code}.'
     else:
@@ -98,7 +106,7 @@ def execute(prompt,schema,readonly,stream=False,*,role='agent'):
         p=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=sys.stderr,text=True)
         try:
             p.stdin.write(prompt);p.stdin.close();thread='unknown'
-            observed = set()
+            seen_failures = set()
             for line in p.stdout:
                 try: event=json.loads(line)
                 except json.JSONDecodeError: continue
@@ -111,7 +119,7 @@ def execute(prompt,schema,readonly,stream=False,*,role='agent'):
                     if changes:emit({'type':'event','kind':'artifact','summary':json.dumps(changes)[:3000],
                                      'evidence':[{'kind':'observation','ref':ref,'description':'Codex reported file changes; outcome not yet verified.'}]})
                 elif kind=='command_execution' and item.get('exit_code') not in (0,None):
-                    emit_command_event(item, ref, observed)
+                    emit_command_event(item, ref, seen_failures)
             rc=p.wait()
             if rc!=0 or not output.exists():raise RuntimeError(f'Codex exited {rc} without a structured result.')
             return json.loads(output.read_text(encoding='utf-8'))

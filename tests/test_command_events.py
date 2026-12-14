@@ -33,9 +33,12 @@ class CommandEventTest(unittest.TestCase):
             ('bracket', '[ -e missing ]', 1),
             ('ls', 'ls missing', 2),
             ('helper', 'rtk ls', 127),
-            ('ls-missing', 'ls', 127),
         ]
         findings = [
+            ('ls-missing', 'ls', 127),
+            ('required', 'npm test', 127),
+            ('quoted-executable', "'LC_ALL=C' grep missing", 1),
+            ('literal-argv', ['LANG=C', 'grep', 'missing'], 1),
             ('grep-error', 'grep pattern missing-file', 2),
             ('crash', 'grep pattern file', 139),
             ('compound', "/bin/bash -lc 'grep x file && make check'", 1),
@@ -61,45 +64,61 @@ class CommandEventTest(unittest.TestCase):
                 self.assertEqual(len(rows) - 1, len(expected))
                 self.assertEqual({e['evidence'][0]['ref']: e['kind'] for e in rows[:-1]}, expected)
 
-    def test_live_budget_reserved_for_finding(self):
-        events = command_events([
-            ('grep-first', "/bin/bash -lc 'grep missing one'", 1),
-            ('grep-repeat', '/usr/bin/grep missing two', 1),
-            ('rg-anchor', 'rg "TODO$" README.md', 1),
-            ('rtk', "/bin/bash -lc 'rtk ls'", 127),
-            ('crash', 'grep x file', 139),
-        ])
+    def run_with_budget(self, cases, budget):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             request = root / 'request.md'
             intent = root / 'intent.md'
             request.write_text('Inspect the fixture.')
             intent.write_text('- Inspect the fixture.\n')
-            with fake_codex(root, events) as log:
+            with fake_codex(root, command_events(cases)) as log:
                 init = subprocess.run(RUNNER + ['init', '--cwd', tmp, '--home', tmp,
                                       '--request', str(request), '--intent', str(intent),
                                       '--endpoint', 'make-plan'], check=True, text=True,
                                       capture_output=True, timeout=10)
                 run_dir = Path(init.stdout.strip())
                 subprocess.run(RUNNER + ['run', str(run_dir), '--max-attempts', '1',
-                               '--live-budget', '1', '--agent', json.dumps(ADAPTER + ['agent']),
+                               '--live-budget', str(budget), '--agent', json.dumps(ADAPTER + ['agent']),
                                '--reviewer', json.dumps(ADAPTER + ['reviewer'])],
                                check=True, text=True, capture_output=True, timeout=15)
                 modes = [json.loads(line)['mode'] for line in log.read_text().splitlines()]
-                self.assertEqual(modes, ['agent', 'live', 'stage'])
-            rows = json.loads((run_dir / 'state.json').read_text())['events']
-            by_id = {row['id']: row for row in rows}
-            observations = [e for e in rows if e['kind'] == 'observation']
-            self.assertEqual([by_id[e['evidence'][0]]['ref'] for e in observations],
-                             ['codex:thread:grep-first', 'codex:thread:rg-anchor', 'codex:thread:rtk'])
-            for row, head, code in zip(observations, ('grep', 'rg', 'rtk'), ('1', '1', '127')):
-                self.assertIn(head, row['summary'])
-                self.assertIn(code, row['summary'])
-            self.assertFalse(any(e.get('ref') == 'codex:thread:grep-repeat' for e in rows))
-            reviews = [e for e in rows if e['kind'] == 'review']
-            self.assertEqual([e['review_type'] for e in reviews], ['live', 'stage'])
-            crash = by_id[reviews[0]['source']]
-            self.assertEqual(crash['checkpoint_kind'], 'finding')
-            self.assertEqual(by_id[crash['evidence'][0]]['ref'], 'codex:thread:crash')
-            self.assertIn('139', crash['summary'])
-            self.assertEqual(by_id[reviews[1]['source']]['kind'], 'stage-result')
+            return modes, json.loads((run_dir / 'state.json').read_text())['events']
+
+    def test_live_budget_reserved_for_finding(self):
+        modes, rows = self.run_with_budget([
+            ('grep-first', "/bin/bash -lc 'LC_ALL=C grep -q absent README.md'", 1),
+            ('grep-repeat', '/usr/bin/grep missing two', 1),
+            ('rg-anchor', 'LANG=C LABEL="two words" rg "TODO$" README.md', 1),
+            ('rtk', "/bin/bash -lc 'rtk ls'", 127),
+            ('crash', 'grep x file', 139),
+        ], budget=1)
+        self.assertEqual(modes, ['agent', 'live', 'stage'])
+        by_id = {row['id']: row for row in rows}
+        observations = [e for e in rows if e['kind'] == 'observation']
+        self.assertEqual([by_id[e['evidence'][0]]['ref'] for e in observations],
+                         ['codex:thread:grep-first', 'codex:thread:rg-anchor', 'codex:thread:rtk'])
+        for row, head, code in zip(observations, ('grep', 'rg', 'rtk'), ('1', '1', '127')):
+            self.assertIn(head, row['summary'])
+            self.assertIn(code, row['summary'])
+        self.assertFalse(any(e.get('ref') == 'codex:thread:grep-repeat' for e in rows))
+        reviews = [e for e in rows if e['kind'] == 'review']
+        self.assertEqual([e['review_type'] for e in reviews], ['live', 'stage'])
+        crash = by_id[reviews[0]['source']]
+        self.assertEqual(crash['checkpoint_kind'], 'finding')
+        self.assertEqual(by_id[crash['evidence'][0]]['ref'], 'codex:thread:crash')
+        self.assertIn('139', crash['summary'])
+        self.assertEqual(by_id[reviews[1]['source']]['kind'], 'stage-result')
+
+    def test_retried_finding_preserves_evidence_and_live_budget(self):
+        modes, rows = self.run_with_budget([
+            ('first', 'make check', 2),
+            ('retry', "/bin/bash -lc 'CI=1 /usr/bin/make check'", 2),
+            ('required', 'npm test', 127),
+        ], budget=2)
+        self.assertEqual(modes, ['agent', 'live', 'live', 'stage'])
+        by_id = {row['id']: row for row in rows}
+        reviewed = [by_id[e['source']] for e in rows if e.get('review_type') == 'live']
+        self.assertEqual([by_id[e['evidence'][0]]['ref'] for e in reviewed],
+                         ['codex:thread:first', 'codex:thread:required'])
+        retry, = [e for e in rows if e['kind'] == 'observation']
+        self.assertEqual(by_id[retry['evidence'][0]]['ref'], 'codex:thread:retry')
