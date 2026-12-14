@@ -77,7 +77,7 @@ For each release, set `[project].version` in `pyproject.toml` and `version` in `
 
 One learning decision per terminal run, no automatic rewrite during execution. The reviewer can return `decision: unchanged|propose`, `reason`, `evidence_ids`, `alternative`, `next_test`, and for a proposal `skill` (an executed stage), `new_text` (entire revised SKILL.md). Proposals also name the behavior pattern, causal hypothesis and exact original instruction excerpt. The runner stores original/revised text, hashes and an exact diff in `learning.json` plus the event history. `graph RUN` exports evidence, intent and intervention links. Learning does not authorize publishing a change.
 
-Learning decisions must cite at least one relevant event ID from `history`. A blocked stage receipt or an intervention can support the decision. The runner rejects revisions that change only line endings or leading or trailing whitespace.
+Learning decisions must cite at least one relevant event ID from `history`. A blocked stage receipt or an intervention can support the decision. The runner recognizes LF, CRLF and CR line endings when checking the skill name in front matter. It rejects revisions that change only line endings or leading or trailing whitespace.
 
 When the run has pillars, a proposal from either learning input path must include the reviewer’s `pillar_check` with `status` set to `pass` and a nonblank `reason` for the full `new_text`. Return `unchanged` if no compliant revision is justified. The runner binds the check to the SHA-256 of those exact UTF-8 bytes. Adoption requires a passing check with a matching digest, including for previously saved proposals.
 

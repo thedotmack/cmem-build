@@ -303,6 +303,28 @@ class RuntimeTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'change its text'):
                     b.validate_learning(state, answer, payload)
 
+    def test_adopts_cr_only_revision_byte_for_byte(self):
+        skills = shutil.copytree(b.SKILLS, self.root / 'skills')
+        shutil.copy(b.SKILLS.parent / 'PILLARS.md', self.root)
+        target = skills / 'research' / 'SKILL.md'
+        original = target.read_text(encoding='utf-8').replace('\n', '\r')
+        target.write_bytes(original.encode('utf-8'))
+        with patch.object(b, 'SKILLS', skills):
+            state = self.start('research')
+        self.stage(state)
+        b.apply_review(self.path, state, self.review(state))
+        snapshot = b.learning_payload(self.path, state)['stage_skills']['research']
+        self.assertEqual(snapshot, original)
+        reviewed = snapshot + 'Cite the observed outcome.\r'
+        record = b.record_learning(self.path, state, {
+            'decision': 'propose', 'skill': 'research', 'new_text': reviewed,
+            'reason': 'Fixture review.', 'alternative': 'Unknown.', 'next_test': 'Compare outcomes.',
+            'instruction_excerpt': 'Use fresh agents', 'evidence_ids': [state['results'][0]['result']],
+            'pillar_check': {'status': 'pass', 'reason': 'Fixture review.'}})
+        self.assertEqual(record['pillar_check']['new_sha256'], b.digest(reviewed))
+        b.adopt(self.path, b.load(self.path), skills)
+        self.assertEqual(target.read_bytes(), reviewed.encode('utf-8'))
+
     def test_previous_run_recognizes_adopted_crlf_revision(self):
         state = self.start('research')
         self.stage(state)
