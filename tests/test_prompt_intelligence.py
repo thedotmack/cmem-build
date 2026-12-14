@@ -1,3 +1,4 @@
+import claude_mem_fixture  # noqa: F401  (stand-in Claude-Mem for readiness checks)
 import importlib.util
 import json
 import os

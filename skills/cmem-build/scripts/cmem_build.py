@@ -11,12 +11,16 @@ import os
 from pathlib import Path
 import queue
 import re
+import shutil
 import shlex
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
-from time import monotonic
+import time
+from time import monotonic, sleep
+import urllib.request
 import uuid
 import difflib
 
@@ -220,6 +224,218 @@ def init(request, intent, cwd, endpoint, home=DEFAULT_HOME, previous_run=None):
         save(path,state)
         flush_ledger(path, state)
         return path
+
+
+CLAUDE_MEM_HOSTS = ('codex', 'command', 'claude-code')
+READ_ONLY_STAGES = ('research', 'make-plan')  # their agents only read; later stages' agents may change the workspace
+CODEX_HOOKS = ('context', 'session-init', 'observation')  # Claude-Mem's Codex hooks: timeline in, session and observations out
+ADAPTER = Path(__file__).resolve().with_name('codex_adapter.py')
+
+
+class ClaudeMemNotReady(RuntimeError):
+    """Claude-Mem is not running, or its timelines would not reach this host's stage agents."""
+
+
+def not_ready(host, problem, fix):
+    return ClaudeMemNotReady(f'Claude-Mem is not ready for host {host}: {problem} Fix: {fix} '
+                             'No stage was started; CMEM Build does not run without Claude-Mem underneath (Pillar 2).')
+
+
+def claude_mem_worker_url(host):
+    url = os.environ.get('CLAUDE_MEM_WORKER_URL')
+    if url:
+        return url.rstrip('/')
+    data = Path(os.environ.get('CLAUDE_MEM_DATA_DIR') or Path.home()/'.claude-mem').expanduser()
+    for source, key in ((data/'worker.pid', 'port'), (data/'settings.json', 'CLAUDE_MEM_WORKER_PORT')):
+        try:
+            return f'http://127.0.0.1:{int(read_json(source)[key])}'
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    raise not_ready(host, f'no running worker was found in {data} (no worker.pid port or CLAUDE_MEM_WORKER_PORT).',
+                    'start Claude-Mem with `npx claude-mem start`, or set CLAUDE_MEM_WORKER_URL.')
+
+
+def check_claude_mem_worker(host, timeout=5):
+    url = claude_mem_worker_url(host)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(url+'/api/health', timeout=timeout) as response:
+            health = json.loads(response.read().decode('utf-8'))
+    except (OSError, ValueError) as err:
+        raise not_ready(host, f'the worker at {url} did not answer its health check ({err}).',
+                        'start Claude-Mem with `npx claude-mem start` and check `npx claude-mem doctor`.') from err
+    if not isinstance(health, dict) or health.get('status') != 'ok':
+        raise not_ready(host, f'the worker at {url} reported {str(health)[:200]}.', 'run `npx claude-mem doctor`.')
+    return url, health.get('version')
+
+
+def codex_hooks_configured(host):
+    """Check that Codex is set up to run Claude-Mem's hooks: the timeline in, observations out."""
+    home = Path(os.environ.get('CODEX_HOME') or Path.home()/'.codex').expanduser()
+    hooks_path = home/'hooks.json'
+    install = 'run `npx claude-mem install --ide codex-cli`.'
+    try:
+        hooks = read_json(hooks_path)['hooks']
+        if not isinstance(hooks, dict): raise ValueError('hooks is not an object')
+    except (OSError, ValueError, KeyError, TypeError) as err:
+        raise not_ready(host, f'{hooks_path} has no readable Claude-Mem hooks ({err}).', install) from err
+    try:
+        config = (home/'config.toml').read_text(encoding='utf-8')
+    except OSError:
+        config = ''
+    features = re.search(r'(?ms)^\s*\[features\][^\[]*', config)
+    if not features or not re.search(r'(?m)^\s*hooks\s*=\s*true\b', features.group(0)):
+        raise not_ready(host, f'Codex hooks are not enabled in {home/"config.toml"} ([features] hooks = true).', install)
+    commands = [h.get('command', '') for groups in hooks.values() if isinstance(groups, list) for g in groups if isinstance(g, dict)
+                for h in (g.get('hooks') or []) if isinstance(h, dict) and isinstance(h.get('command'), str)]
+    for action in CODEX_HOOKS:
+        if not any(re.search(rf'\bhook\s+codex\s+{action}\b', c) for c in commands):
+            raise not_ready(host, f'{hooks_path} has no `claude-mem hook codex {action}` hook.', install)
+
+
+def claude_mem_db(host):
+    db = Path(os.environ.get('CLAUDE_MEM_DATA_DIR') or Path.home()/'.claude-mem').expanduser()/'claude-mem.db'
+    if not db.is_file():
+        raise not_ready(host, f'{db} does not exist, so observations cannot be confirmed.', 'run `npx claude-mem doctor`.')
+    return db
+
+
+def launch_probe(host, cwd, timeout, args, stages):
+    """Run the launch probe: it starts the host's stage agent and reviewer and prints each launch's token and answer."""
+    started = int(time.time() * 1000)
+    try:
+        p = subprocess.run(args, input=json.dumps({'stages': stages})+'\n', cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        launches = json.loads(p.stdout.strip().splitlines()[-1])['launches'] if p.returncode == 0 else None
+        if launches is not None and (not isinstance(launches, list) or not launches or not all(
+                isinstance(x, dict) and isinstance(x.get('role'), str) and isinstance(x.get('token'), str) and x['token']
+                and isinstance(x.get('readonly'), bool) and isinstance(x.get('answer'), dict) for x in launches)):
+            raise ValueError('launches must be a nonempty list of {role, readonly (true or false), token, answer}')
+    except (OSError, subprocess.TimeoutExpired, ValueError, IndexError, KeyError, TypeError) as err:
+        raise not_ready(host, f'the launch probe `{shlex.join(args)}` failed ({err}).', 'check the host login and run the probe again.') from err
+    if launches is None:
+        raise not_ready(host, f'the launch probe `{shlex.join(args)}` exited {p.returncode} ({p.stderr.strip()[-300:]}).',
+                        'check the host login and run the probe again.')
+    return [dict(x, started=started) for x in launches]
+
+
+def verify_launch(host, db, launch, wait):
+    """Confirm one probe launch got the timeline and that Claude-Mem recorded its session and observations."""
+    role, answer = launch['role'], launch['answer']
+    if answer.get('context') != 'yes':
+        raise not_ready(host, f'the {role} launch, started as CMEM Build starts it, got no Claude-Mem timeline.',
+                        'make sure the host runs Claude-Mem\'s context hook at session start (for Codex, `claude-mem hook codex context`; trust the hooks once with /hooks).')
+    row_id = (answer.get('first_row_id') or '').strip()
+    m = re.fullmatch(r'#?(S?)(\d+)', row_id)
+    if row_id and not m:
+        raise not_ready(host, f'the {role} launch reported an unrecognized timeline row id {row_id!r}.', 'run the probe again.')
+    deadline = monotonic() + wait
+    while True:
+        c = sqlite3.connect(f'file:{db}?mode=ro', uri=True)
+        try:
+            session = c.execute('SELECT s.memory_session_id, s.project, u.content_session_id FROM user_prompts u JOIN sdk_sessions s '
+                                'ON s.content_session_id = u.content_session_id WHERE u.prompt_text LIKE ? LIMIT 1',
+                                ('%'+launch['token']+'%',)).fetchone()
+            # Every tool call reaches Claude-Mem through its observation hook; the observer then distills only what it finds notable.
+            tool_events = c.execute('SELECT COUNT(*) FROM tool_uses WHERE content_session_id = ?', (session[2],)).fetchone()[0] if session else 0
+            observations = c.execute('SELECT COUNT(*) FROM observations WHERE memory_session_id = ?',
+                                     (session[0],)).fetchone()[0] if session and session[0] else 0
+            owner = c.execute(f"SELECT project FROM {'session_summaries' if m.group(1) else 'observations'} WHERE id = ?",
+                              (int(m.group(2)),)).fetchone() if m else None
+            # A blank row id is only believable for a project with no memory before the probe started.
+            history = sum(c.execute(f'SELECT COUNT(*) FROM {table} WHERE project IN (?, ?) AND created_at_epoch < ?',
+                                    (session[1], session[1].rsplit('/', 1)[0], launch['started'])).fetchone()[0]
+                          for table in ('observations', 'session_summaries')) if session and not m else 0
+        finally:
+            c.close()
+        if session and tool_events and (owner or not m):
+            break
+        if monotonic() > deadline:
+            missing = ('no session' if not session else 'no tool events' if not tool_events else f'no timeline row {row_id}')
+            raise not_ready(host, f'Claude-Mem recorded {missing} for the {role} launch in {db} within {wait}s.',
+                            'make sure the host runs Claude-Mem\'s session and observation hooks (for Codex, `claude-mem hook codex session-init` and `observation`), and check `npx claude-mem doctor`.')
+        sleep(5)
+    if history:
+        raise not_ready(host, f'the {role} launch reported no timeline row, but project {session[1]} already has memory.',
+                        'make sure Codex runs `claude-mem hook codex context` at session start.')
+    # A worktree's timeline also shows its parent project's rows (project 'repo/worktree' reads 'repo').
+    if owner and owner[0] != session[1] and not session[1].startswith(owner[0] + '/'):
+        raise not_ready(host, f'the {role} launch quoted timeline row {row_id} from project {owner[0]}, not {session[1]}.',
+                        'run the probe again from the project directory.')
+    return {'role': role, 'sandbox': 'read-only' if launch.get('readonly') else 'workspace-write', 'project': session[1],
+            'timeline_row': row_id or None, 'tool_events': tool_events, 'observations': observations, 'session': session[2]}
+
+
+def check_claude_mem(host, cwd, probe=None, stages=None):
+    """Verify that the agents this host starts get the Claude-Mem timeline and are recorded. Never sends observations.
+
+    stages lists the stages the run may still dispatch (None: assume any). The probe launches a stage agent for each
+    sandbox those stages use, plus a reviewer."""
+    if host not in CLAUDE_MEM_HOSTS:
+        raise not_ready(host or 'unset', 'no host was named, so timeline delivery cannot be checked.',
+                        f'pass --claude-mem-host ({"|".join(CLAUDE_MEM_HOSTS)}) or set CMEM_BUILD_CLAUDE_MEM_HOST.')
+    if host == 'claude-code':
+        raise not_ready(host, 'CMEM Build cannot yet launch Claude Code stage agents to prove the timeline reaches them '
+                        'and that Claude-Mem records them.',
+                        'use --claude-mem-host command with a --claude-mem-probe that launches your stage agent and reviewer '
+                        '(see docs/RUNTIME.md, Claude-Mem readiness), or run with --claude-mem-host codex.')
+    if host == 'command' and not probe:
+        raise not_ready(host, 'host command needs a launch probe.',
+                        'pass --claude-mem-probe or set CMEM_BUILD_CLAUDE_MEM_PROBE to a command that launches your stage agent '
+                        'and reviewer and prints their answers (see docs/RUNTIME.md).')
+    url, version = check_claude_mem_worker(host)
+    if host == 'codex':
+        codex_hooks_configured(host)
+    db = claude_mem_db(host)
+    wait = int(os.environ.get('CMEM_BUILD_CLAUDE_MEM_WAIT') or 300)
+    args = [sys.executable, str(ADAPTER), 'probe'] if host == 'codex' else probe
+    launches = [verify_launch(host, db, x, wait)
+                for x in launch_probe(host, cwd, int(os.environ.get('CMEM_BUILD_CLAUDE_MEM_PROBE_TIMEOUT') or 900), args, stages)]
+    # Every agent this run may start must be covered: a stage agent in each sandbox its stages use, and the read-only reviewer.
+    needed = {('agent', s in READ_ONLY_STAGES) for s in (STAGES if stages is None else stages)} | {('reviewer', True)}
+    missing = sorted(needed - {(x['role'], x['sandbox'] == 'read-only') for x in launches})
+    if missing:
+        names = ', '.join(f'{"read-only" if ro else "workspace-write"} {role}' for role, ro in missing)
+        raise not_ready(host, f'the launch probe verified no {names} launch; every agent this run may start must be launched and recorded.',
+                        'make the probe launch a stage agent in each sandbox the requested stages use, and a read-only reviewer (see docs/RUNTIME.md, Claude-Mem readiness).')
+    sessions = [x.pop('session') for x in launches]
+    if len(set(sessions)) != len(sessions):
+        raise not_ready(host, 'two probe launches matched the same recorded Claude-Mem session.',
+                        'make the probe start a fresh session for each launch.')
+    ready = {'host': host, 'worker_url': url, 'worker_version': version, 'launches': launches,
+             'timeline': 'present' if all(x['timeline_row'] for x in launches) else 'empty-project'}
+    if host == 'command':
+        ready['probe'] = probe
+    return ready
+
+
+def bundled_adapter(cmd, mode):
+    """True when cmd is exactly this interpreter + the bundled Codex adapter + mode, with nothing that could change its Codex profile."""
+    if not (isinstance(cmd, list) and len(cmd) == 3 and cmd[2] == mode and Path(cmd[1]).is_absolute() and Path(cmd[1]).resolve() == ADAPTER):
+        return False
+    # The probe runs the adapter with this interpreter, so the dispatched one must be the same executable.
+    if os.sep in cmd[0] and not Path(cmd[0]).is_absolute():
+        return False  # a relative interpreter path depends on the directory it is resolved from
+    interpreter = cmd[0] if os.sep in cmd[0] else shutil.which(cmd[0])
+    return bool(interpreter) and os.path.realpath(interpreter) == os.path.realpath(sys.executable)
+
+
+def require_claude_mem(path, state, host, probe, reviewer_only=False, commands=(), native=False):
+    if native and host == 'codex':
+        raise not_ready(host, 'prepare hands the prompt to a native subagent, whose launch path (and hooks, such as SubagentStart) the built-in Codex check does not exercise.',
+                        'use --claude-mem-host command with a --claude-mem-probe that launches the native stage agent and reviewer, or use run with the bundled adapter.')
+    # The built-in Codex check launches the bundled adapter, so it can only vouch for those exact commands.
+    for cmd, mode in commands:
+        if host == 'codex' and cmd and not bundled_adapter(cmd, mode):
+            raise not_ready(host, f'`{shlex.join(cmd)}` is not the bundled Codex adapter `{mode}` command, so the built-in Codex check cannot vouch for it.',
+                            'use the bundled adapter command as is, or use --claude-mem-host command with a --claude-mem-probe that launches exactly what you dispatch.')
+    stage = current_stage(state)
+    # Only an active run dispatches more stages; otherwise only a reviewer (stage or learning) may start.
+    stages = (list(STAGES[STAGES.index(stage):STAGES.index(state['endpoint'])+1])
+              if stage and state['status'] == 'active' and not reviewer_only else [])
+    ready = check_claude_mem(host, state['cwd'], probe, stages)
+    event(state, 'claude-mem-ready', **ready)
+    save(path, state)
+    return ready
 
 
 def link_previous_revision(path,state,previous_run,prior,change):
@@ -642,6 +858,10 @@ def automated_review(path,state,reviewer,timeout,kind):
                 retry=[sys.executable,*sys.argv]
             else:
                 retry=[sys.executable,str(Path(__file__).resolve()),'learn',str(path),'--reviewer',shlex.join(reviewer),'--review-timeout',str(timeout)]
+                ready=next((e for e in reversed(state['events']) if e['kind']=='claude-mem-ready'),None)
+                if ready:
+                    retry+=['--claude-mem-host',ready['host']]
+                    if ready.get('probe'): retry+=['--claude-mem-probe',json.dumps(ready['probe'])]
             event(state,'review-rejected',review_type=kind,reason=str(err),**fields)
             save(path,state)
             raise ReviewRejected(f'{kind.capitalize()} review rejected twice: {err}\nRetry with: {shlex.join(retry)}') from err
@@ -939,6 +1159,11 @@ def main(argv=None):
             q.add_argument('--reviewer')
             q.add_argument('--review-timeout', type=int, default=os.environ.get('CMEM_BUILD_REVIEW_TIMEOUT', 1200),
                            help='Reviewer timeout in seconds (default: CMEM_BUILD_REVIEW_TIMEOUT or 1200).')
+        if name in ('run','prepare','learn'):
+            q.add_argument('--claude-mem-host',choices=CLAUDE_MEM_HOSTS,default=os.environ.get('CMEM_BUILD_CLAUDE_MEM_HOST') or None,
+                           help='Host whose stage agents must receive Claude-Mem timelines (default: CMEM_BUILD_CLAUDE_MEM_HOST).')
+            q.add_argument('--claude-mem-probe',default=os.environ.get('CMEM_BUILD_CLAUDE_MEM_PROBE'),
+                           help='For host command: a command that launches the stage agent and reviewer and prints their probe answers.')
         if name=='run':
             q.add_argument('--agent',required=True);q.add_argument('--max-attempts',type=int,default=12);q.add_argument('--timeout',type=int,default=1800);q.add_argument('--live-budget',type=int,default=3)
         if name=='apply': q.add_argument('--skill-root',required=True);q.add_argument('--approve',action='store_true',required=True)
@@ -972,7 +1197,9 @@ def main(argv=None):
                     edges.append({'source':x['id'],'target':key,'kind':'assesses'})
                     edges.extend({'source':key,'target':r,'kind':'supported_by'} for r in val['evidence_ids'])
             out={'nodes':nodes,'edges':edges}
-        elif a.cmd=='prepare': out=prepare(path,state)
+        elif a.cmd=='prepare':
+            require_claude_mem(path,state,a.claude_mem_host,command(a.claude_mem_probe),native=True)
+            out=prepare(path,state)
         elif a.cmd=='checkpoint': out={'event':record_checkpoint(path,state,read_json(a.input))}
         elif a.cmd=='finish': out={'event':record_result(path,state,read_json(a.input))}
         elif a.cmd=='review-input': out=review_payload(path,state)
@@ -990,12 +1217,18 @@ def main(argv=None):
         elif a.cmd=='learn':
             if state['learning'] is not None: raise ValueError('This run already has a learning review.')
             if a.input: out=record_learning(path,state,read_json(a.input))
-            else: out=automated_review(path,state,command(a.reviewer),a.review_timeout,'learning')
+            else:
+                require_claude_mem(path,state,a.claude_mem_host,command(a.claude_mem_probe),reviewer_only=True,commands=[(command(a.reviewer),'reviewer')])
+                out=automated_review(path,state,command(a.reviewer),a.review_timeout,'learning')
         elif a.cmd=='apply': adopt(path,state,a.skill_root);out=state['learning']
         elif a.cmd=='run':
             reviewer=command(a.reviewer);agent=command(a.agent)
             if not reviewer: raise ValueError('Run requires an independent reviewer.')
             if min(a.max_attempts,a.timeout,a.review_timeout)<=0 or a.live_budget<0: raise ValueError('Invalid run limits.')
+            # Before any agent or reviewer starts, including a pending review or the learning review.
+            learning_due=state['status']=='endpoint-reached' and state['learning'] is None and any(x['kind']=='stage-result' for x in state['events'])
+            if state['status']=='active' or state['pending'] or learning_due:  # a finished, reviewed run starts nothing, so it needs no probe
+                require_claude_mem(path,state,a.claude_mem_host,command(a.claude_mem_probe),commands=[(agent,'agent'),(reviewer,'reviewer')])
             if state['pending']:
                 if state['pending']['type']=='stage': automated_review(path,state,reviewer,a.review_timeout,'stage')
                 else: apply_review(path,state,invoke(reviewer,review_payload(path,state),state['cwd'],a.review_timeout))

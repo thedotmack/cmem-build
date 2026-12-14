@@ -19,7 +19,7 @@ ADAPTER="$ROOT/skills/cmem-build/scripts/codex_adapter.py"
 # request.md = original human request and relevant clarifications
 # intent.md = agreed Markdown bullets
 RUN=$(python3 "$RUNNER" init --request request.md --intent intent.md --cwd /path/to/target --endpoint childhood)
-python3 "$RUNNER" run "$RUN" --agent "python3 '$ADAPTER' agent" --reviewer "python3 '$ADAPTER' reviewer"
+python3 "$RUNNER" run "$RUN" --claude-mem-host codex --agent "python3 '$ADAPTER' agent" --reviewer "python3 '$ADAPTER' reviewer"
 python3 "$RUNNER" status "$RUN"
 ```
 
@@ -31,10 +31,10 @@ Codex emits events while working; the observer can run on those events. `codex e
 
 ## Native host / checkpoint mode
 
-1. `prepare RUN` saves the exact task prompt and prints the stage request. Dispatch a fresh native agent with that prompt.
+1. `prepare RUN --claude-mem-host <host>` checks [Claude-Mem readiness](#claude-mem-readiness), saves the exact task prompt and prints the stage request. Dispatch a fresh native agent with that prompt.
 2. On a meaningful host event, `checkpoint RUN --input event.json`. On stage return, `finish RUN --input result.json`.
 3. `review-input RUN` returns an evidence-grounded reviewer prompt. Dispatch it to a separate fresh agent. Save its JSON decision and call `review RUN --input decision.json`. The response carries the correction in `steering` and its `intervention_id`. Deliver both to the active agent if supported, otherwise use them at the next safe handoff. In the `finish` receipt, `steering_applied: true` covers every correction of the attempt, in its prompt or live; if any was held back or not applied, list the applied IDs instead. Only independent review can advance the stage.
-4. When the authorized endpoint has been reached (or a blocked run is deliberately closed), use `learn RUN --reviewer '<trusted independent reviewer command>'` or provide a fresh reviewer's JSON via `learn RUN --input learning.json`.
+4. When the authorized endpoint has been reached (or a blocked run is deliberately closed), use `learn RUN --claude-mem-host <host> --reviewer '<trusted independent reviewer command>'` or provide a fresh reviewer's JSON via `learn RUN --input learning.json`.
 
 The manually supplied review path trusts the host to have actually used an independent agent; the runner cannot attest to the host's model context. Native agents must not use this path to self-certify their own changes.
 
@@ -63,13 +63,31 @@ At initialization the runner snapshots the plugin’s `PILLARS.md` if present. F
 
 Each assessment includes `intent_id`, `status`, `evidence_ids`, and `reason`. The payload’s `valid_evidence_ids` lists all evidence events, including those older than the recent history window. Use only these IDs in assessments. Every status except `unverified` requires at least one. The payload’s `allowed_statuses` includes `unverified`, `planned`, `partial`, and `contradicted` during research and make-plan. Later stages also allow `verified` when actual execution evidence supports the intent. If a live or stage review payload omits `allowed_statuses`, the Codex adapter requires `stage` to derive them. To `accept` a stage, assess every current intent and confirm the agent returned a complete receipt. The runner checks the references. The reviewer judges whether the cited evidence establishes the intent.
 
-If a stage or learning reviewer exits successfully with an invalid answer, including invalid UTF-8, unpaired surrogates in review text, or excessively nested JSON, the runner sends the same review context once more with the validation error. A second invalid answer records a `review-rejected` event and exits with an error and a retry command. For a pending stage, repeat the original `run` command to review the saved receipt before dispatching more work. For learning, use `learn RUN --reviewer '<reviewer command>'` to finish the review against the saved terminal outcome.
+If a stage or learning reviewer exits successfully with an invalid answer, including invalid UTF-8, unpaired surrogates in review text, or excessively nested JSON, the runner sends the same review context once more with the validation error. A second invalid answer records a `review-rejected` event and exits with an error and a retry command. For a pending stage, repeat the original `run` command to review the saved receipt before dispatching more work. For learning, use the printed retry command, or `learn RUN --claude-mem-host <host> --reviewer '<reviewer command>'`, to finish the review against the saved terminal outcome. The printed retry carries the host and probe of the run's last readiness check.
 
 Live calls are bounded (default three per attempt) and deduplicate identical material checkpoints; remaining checkpoints are kept for the final review. No polling of product state. An unavailable reviewer is a coverage gap, not successful verification. Stage review is mandatory. An accepted Childhood result with unmet intentions leaves the run blocked, not done. `status` reports verified count, percent and individual dispositions, including contradictions and unverified items.
 
 ## Claude-Mem underneath
 
 Claude-Mem is required. It is already running in the host, records observations on its own, supplies timelines to each stage and subagent, and carries session context from one session to the next. CMEM Build does not write observations to Claude-Mem, mirror checkpoints into it, or copy Claude-Mem's observations or session context into its own files. No service other than Claude-Mem is added.
+
+## Claude-Mem readiness
+
+Before `run` starts any agent or reviewer, before `learn --reviewer`, and on every `prepare`, the runner checks that Claude-Mem is running under the agents it will start. Name the host with `--claude-mem-host` or `CMEM_BUILD_CLAUDE_MEM_HOST`. If no host is named or any check fails, the runner prints what is missing and how to fix it, exits with an error and starts no stage. It records a passing check as a `claude-mem-ready` event. It never stores timeline text and never sends observations to Claude-Mem. It doesn't change the host's setup.
+
+| Host | What the runner checks |
+| --- | --- |
+| `codex` | The worker answers `/api/health`. `$CODEX_HOME/config.toml` (default `~/.codex`) enables hooks, and `hooks.json` has Claude-Mem's `hook codex context`, `session-init` and `observation` hooks. Then the bundled adapter starts short Codex sessions through the same code it uses for this run: one stage agent for each sandbox the remaining stages up to the endpoint use (`read-only` for Research and Make Plan, `workspace-write` for later stages), with the agent model, and one `read-only` reviewer with the reviewer model. A Research-only run probes only read-only sessions; `learn --reviewer`, or a run that is no longer active (endpoint reached or blocked), probes only the reviewer. Each session runs a command, reads a file and reports the first row of the Claude-Mem timeline it was given. The runner confirms in Claude-Mem's database (`claude-mem.db` under `CLAUDE_MEM_DATA_DIR`, default `~/.claude-mem`) that the row exists in the session's project (or its parent project, for a worktree), and that Claude-Mem recorded the session and its tool events. The event lists, for each launch, the project, the timeline row id, the tool-event count and the observation count. |
+| `command` | The worker answers `/api/health`. Then `--claude-mem-probe` (or `CMEM_BUILD_CLAUDE_MEM_PROBE`) gets `{"stages": [...]}` (the stages the run may still dispatch) on stdin, launches your host's stage agent (in each sandbox those stages use) and reviewer the way your adapter starts them, and prints one JSON line: `{"launches": [{"role": "agent", "readonly": false, "token": "...", "answer": {"context": "yes", "project": "...", "first_row_id": "#S12"}}, ...]}`. Each launch states its sandbox as a JSON boolean `readonly`. Each launch's prompt must contain its unique `token`, and `answer` is what that session reports about the Claude-Mem timeline it was given. The runner then confirms each launch in Claude-Mem's database exactly as for `codex`. |
+| `claude-code` | Not supported yet: CMEM Build cannot launch Claude Code stage agents to prove the timeline reaches them, so the check stops with this message and starts nothing. Use `command` with a probe that launches your Claude Code agents, or `codex`. |
+
+Every host that passes has had its launches verified: a context hook that answers is not enough. The probe must cover every agent the run may start: a stage agent in each sandbox the requested stages use, and a read-only reviewer, each in its own recorded session. If any is missing, any launch got no timeline, or Claude-Mem recorded no session or tool events for it, the run stops before dispatch.
+
+The built-in Codex check vouches only for the bundled adapter commands (`python3 codex_adapter.py agent` and `reviewer`, with nothing wrapped around them), because the probe launches exactly those. Give the adapter by absolute path, run with the same Python that runs the runner (the probe uses it). A `run` that has nothing left to start (the endpoint is reached and reviewed) skips the check. `prepare`, which hands the prompt to a native subagent, is refused with host `codex` for the same reason: use host `command` with a probe that launches your native stage agent and reviewer. If `run` or `learn --reviewer` is given any other agent or reviewer command with host `codex`, it stops before dispatch; use host `command` with a probe that launches what you dispatch. The Codex probe uses the same `codex` on `PATH` as the adapter, so its sessions use your Codex login. It waits up to `CMEM_BUILD_CLAUDE_MEM_WAIT` seconds (default 300) for Claude-Mem to record each session. Claude-Mem's observer turns tool events into observations only when it finds them notable, so the check requires tool events and reports observations. A new project passes with `timeline: empty-project` until Claude-Mem has observed one session there.
+
+The worker address comes from `CLAUDE_MEM_WORKER_URL`, then the port in Claude-Mem's `worker.pid` or `CLAUDE_MEM_WORKER_PORT` setting under `CLAUDE_MEM_DATA_DIR`. To set up Codex, use Claude-Mem's normal installer, `npx claude-mem install --ide codex-cli`.
+
+To run the same Codex check as a test against this machine's real Claude-Mem: `CMEM_BUILD_LIVE_CLAUDE_MEM=1 python3 -m unittest discover -s tests -p 'test_claude_mem_readiness.py' -k live`.
 
 ## Prompt Intelligence ledger
 

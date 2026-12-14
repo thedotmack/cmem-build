@@ -1,3 +1,4 @@
+import claude_mem_fixture  # noqa: F401  (stand-in Claude-Mem for readiness checks)
 import importlib.util
 import io
 import json
@@ -183,7 +184,9 @@ class RuntimeTest(unittest.TestCase):
                     else:
                         args.extend(['--agent', 'fixture-agent'])
                     error = subprocess.TimeoutExpired('fixture-reviewer', expected)
-                    with patch.object(b.subprocess, 'run', side_effect=error) as reviewer:
+                    # The readiness check runs first; stub it so only the reviewer uses subprocess.run.
+                    with patch.object(b, 'check_claude_mem', return_value={'host': 'command'}), \
+                            patch.object(b.subprocess, 'run', side_effect=error) as reviewer:
                         with self.assertRaises(subprocess.TimeoutExpired):
                             b.main(args)
                     self.assertEqual(reviewer.call_args.kwargs['timeout'], expected)

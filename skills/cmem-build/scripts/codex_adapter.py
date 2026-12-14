@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import uuid
 
 S={'type':'string'}
 B={'type':'boolean'}
@@ -27,6 +28,12 @@ EVIDENCE=obj(kind=S,ref=S,description=S)
 ASSESS=obj(intent_id=S,status=enum('unverified','planned','partial','verified','contradicted'),evidence_ids=arr(S),reason=S)
 RESULT=obj(status=enum('complete','continue','blocked'),summary=S,evidence=arr(EVIDENCE),artifact={'type':['string','null']},steering_applied=arr(S))
 LIVE=obj(decision=enum('observe','steer'),reason=S,message=S,assessments=arr(ASSESS))
+PROBE=obj(context=enum('yes','no'),project=S,first_row_id=S)
+PROBE_PROMPT=('CMEM Build Claude-Mem readiness probe {token}. Do not change any files. Run pwd, then read the first lines of one '
+              'file in the working directory (README if there is one) and note in one sentence what the project is. Then look at '
+              'the Claude-Mem project memory (recent context or timeline) you were given at session start and report: context yes '
+              'or no, the project it names, and the id of its first timeline row exactly as shown (for example #1234 or #S123). '
+              'If you were given no Claude-Mem context, answer context no with empty strings.')
 STAGE=obj(decision=enum('accept','revise','blocked'),reason=S,message=S,assessments=arr(ASSESS))
 LEARN=obj(decision=enum('unchanged','propose'),reason=S,evidence_ids=arr(S),alternative=S,next_test=S,skill=S,new_text=S,pattern=S,hypothesis=S,instruction_excerpt=S,prior_assessment=obj(status=enum('improved','regressed','inconclusive','not-comparable'),reason=S,evidence_ids=arr(S)),
           pillar_check={'anyOf': [obj(status=enum('pass'), reason=S), {'type': 'null'}]})
@@ -179,6 +186,10 @@ def execute(prompt,schema,readonly,stream=False,*,role='agent'):
             if p.stdin and not p.stdin.closed:p.stdin.close()
 
 
+def stage_readonly(stage):
+    return stage in ('research','make-plan')  # these stages only read; others may change the workspace
+
+
 def main():
     mode=sys.argv[1] if len(sys.argv)>1 else ''
     data=json.loads(sys.stdin.readline())
@@ -188,12 +199,23 @@ def main():
         prompt=data['prompt']
         stage=data['stage']
         # Release can require network/host permissions; never bypass the sandbox.
-        result=execute(prompt,RESULT,readonly=stage in ('research','make-plan'),stream=True)
+        result=execute(prompt,RESULT,readonly=stage_readonly(stage),stream=True)
         # Codex never receives a live correction, so it can acknowledge only corrections its prompt carried.
         carried={i for i in data.get('steering_ids') or [] if isinstance(i,str)}  # from the runner, not parsed from the prompt
         acks=result.pop('steering_applied',None)
         applied=[i for i in acks if isinstance(i,str) and i in carried] if isinstance(acks,list) else []
         emit({'type':'result',**result,'steering_applied':applied})
+    elif mode=='probe':
+        # Launch Codex exactly as this run's stage agents (in each sandbox its remaining stages use) and its reviewers
+        # (read-only) are launched, to prove Claude-Mem runs under every one of them.
+        stages=data.get('stages')
+        modes={stage_readonly(s) for s in stages} if isinstance(stages,list) else {True,False}
+        launches=[]
+        for role,readonly in [('agent',m) for m in (True,False) if m in modes]+[('reviewer',True)]:
+            token='cmem-build-probe-'+uuid.uuid4().hex[:12]
+            launches.append({'role':role,'readonly':readonly,'token':token,
+                             'answer':execute(PROBE_PROMPT.format(token=token),PROBE,readonly=readonly,role=role)})
+        emit({'type':'claude-mem-probe','launches':launches})
     elif mode=='reviewer':
         schema={'live':LIVE,'stage':STAGE,'learning':LEARN}[data['type']]
         emit(execute(reviewer_prompt(data),schema,readonly=True,role='reviewer'))
