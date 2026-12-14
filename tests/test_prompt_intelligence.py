@@ -597,6 +597,63 @@ class RunnerLedgerTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'No unapplied proposal'):
             runner.adopt(path, runner.load(path), src)
 
+    def test_unacknowledged_prompt_correction_keeps_the_stage_open(self):
+        path, _ = self.start()
+        self.cli('prepare', str(path))
+        self.cli('finish', str(path), payload={'status': 'complete', 'summary': 'done',
+                                               'evidence': [{'kind': 'document', 'ref': 'r', 'description': 'd'}]})
+        revise = self.accept_or_revise(path, 'revise', 'Cite the source.')['intervention_id']
+        self.assertEqual(self.cli('prepare', str(path))['steering_ids'], [revise])
+        self.cli('finish', str(path), payload={'status': 'complete', 'summary': 'done', 'steering_applied': [],
+                                               'evidence': [{'kind': 'document', 'ref': 'r', 'description': 'd'}]})
+        state = runner.load(path)
+        self.assertEqual(runner.find_event(state, state['pending']['ref'])['status'], 'continue')
+        with self.assertRaisesRegex(ValueError, 'non-complete agent result cannot be accepted'):
+            runner.apply_review(path, state, {'decision': 'accept', 'reason': 'Looks done.', 'assessments': []})
+        self.assertEqual(runner.load(path)['status'], 'active')
+        self.assertEqual([s['id'] for s in runner.outstanding_steering(runner.load(path))], [revise])
+
+    def test_codex_adapter_takes_correction_ids_from_the_start_message(self):
+        sys.path.insert(0, str(ROOT / 'tests'))
+        from fake_codex import fake_codex
+        adapter = [sys.executable, str(ROOT / 'skills/cmem-build/scripts/codex_adapter.py'), 'agent']
+        context = {'stage': 'research', 'steering': [{'id': 'E00042', 'stage': 'research', 'message': 'Cite it.'}]}
+        prompt = ('# Research skill\n\nExample:\n\n# Current build context\n{}\n\n# Current build context\n'
+                  + json.dumps(context) + '\n\nReturn a stage receipt.\n')
+        start = {'type': 'start', 'run_id': 'r', 'stage': 'research', 'attempt': 2, 'dispatch_id': 'E00043',
+                 'cwd': str(self.root), 'prompt': prompt, 'steering_ids': ['E00042']}
+        with fake_codex(self.root, FAKE_CODEX_ACK_STEERING='1'):
+            p = subprocess.run(adapter, input=json.dumps(start) + '\n', capture_output=True, text=True, timeout=60, cwd=self.root)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        result = [json.loads(line) for line in p.stdout.splitlines() if json.loads(line).get('type') == 'result'][0]
+        self.assertEqual(result['steering_applied'], ['E00042'])  # 'never-delivered' is dropped
+
+    def test_adoption_recovery_is_bound_to_its_skill_root(self):
+        path, state = self.start()
+        self.finish_stage(path, state)
+        skill = runner.read_skill(path, 'research', state)
+        self.proposal(path, state, skill + '\nCite the observed outcome.\n')
+        roots = []
+        for name in ('a', 'b'):
+            src = self.root / name; (src / 'research').mkdir(parents=True)
+            (src / 'research' / 'SKILL.md').write_text(skill, encoding='utf-8', newline='')
+            roots.append(src)
+        real_save, calls = runner.save, []
+        def flaky(p, s):
+            calls.append(1)
+            if len(calls) == 2:
+                raise OSError('disk full')
+            return real_save(p, s)
+        with patch.object(runner, 'save', side_effect=flaky), self.assertRaisesRegex(OSError, 'disk full'):
+            runner.adopt(path, runner.load(path), roots[0])
+        with self.assertRaisesRegex(ValueError, 'adoption into .* is unfinished'):
+            runner.adopt(path, runner.load(path), roots[1])
+        self.assertEqual((roots[1] / 'research' / 'SKILL.md').read_text(encoding='utf-8'), skill)
+        runner.adopt(path, runner.load(path), roots[0])
+        learning = runner.load(path)['learning']
+        self.assertTrue(learning['applied'])
+        self.assertEqual(len(pi.query(runner.ledger_path(path), type='skill_revision', run_id=runner.load(path)['run_id'])), 1)
+
     def test_outcome_recorded_when_the_assessing_run_predates_revision_ids(self):
         earlier = self.adopted_run(self.root / 'home')
         later = runner.init(self.root / 'request.md', self.root / 'intent.md', self.root, 'research', self.root / 'home', earlier)

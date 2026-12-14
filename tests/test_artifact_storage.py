@@ -75,7 +75,7 @@ class ArtifactStorageTest(unittest.TestCase):
     def test_summary_only_receipt_with_omitted_or_null_body(self):
         for fields in [{}, {'artifact': None}]:
             with self.subTest(fields=fields):
-                event = self.finish(**fields)
+                event = self.finish(steering_applied=True, **fields)  # the retry acknowledges the earlier 'Retry.'
                 expected = f"# research — complete\n\nPlan ready.\n\nEvidence: {event['evidence'][0]}\n"
                 self.assertEqual((self.path / event['artifact']).read_bytes(), expected.encode('utf-8'))
                 self.assertNotIn('artifact_sha256', event)
