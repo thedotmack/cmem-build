@@ -159,6 +159,19 @@ class LedgerTest(unittest.TestCase):
         # The lock is an OS byte-range lock on an ordinary file, so a dead process leaves nothing to clean up.
         self.assertTrue(Path(str(self.ledger) + '.lock').exists())
 
+    def test_validation_rejects_what_cannot_be_written_as_strict_utf8_json(self):
+        cases = [({'reason': 'bad \ud800 text', 'assessments': {}}, 'UTF-8|surrogate|encode'),
+                 ({'reason': 'ok', 'assessments': {'I01': {'score': float('nan')}}}, 'JSON'),
+                 ({'reason': 'ok', 'assessments': {'I01': {'score': float('inf')}}}, 'JSON')]
+        for extra, message in cases:
+            fields = {'source': 'h', 'run_id': 'r', 'stage': 'do', 'review_type': 'stage', 'decision': 'accept', **extra}
+            with self.subTest(extra=extra):
+                with self.assertRaisesRegex(pi.LedgerError, message):
+                    pi.validate('verdict', fields)
+                with self.assertRaisesRegex(pi.LedgerError, message):
+                    pi.record(self.ledger, 'verdict', **fields)
+        self.assertFalse(self.ledger.exists() and self.ledger.read_text())
+
     def test_short_writes_complete_the_line(self):
         real_write = os.write
         with patch.object(pi.ledger.os, 'write', side_effect=lambda fd, data: real_write(fd, bytes(data[:1]))):
@@ -354,26 +367,71 @@ class RunnerLedgerTest(unittest.TestCase):
                         if r['intervention_event'] == iv]
                 self.assertEqual([r['delivery'] for r in rows], ['recorded', expected])
 
-    def test_native_finish_acknowledges_corrections_one_by_one(self):
-        path, state = self.start()
-        runner.prepare(path, state)
-        ids = []
-        for summary in ('First drift.', 'Second drift.'):
-            runner.record_checkpoint(path, state, {'kind': 'finding', 'summary': summary,
-                                                   'evidence': [{'kind': 'observation', 'ref': summary, 'description': summary}]})
-            runner.apply_review(path, state, {'decision': 'steer', 'reason': summary, 'message': 'Fix: ' + summary, 'assessments': []})
-            ids.append(state['steering'][-1]['id'])
-        receipt = self.root / 'finish.json'
-        receipt.write_text(json.dumps({'status': 'complete', 'summary': 'done', 'steering_applied': [ids[0]],
-                                       'evidence': [{'kind': 'document', 'ref': 'r', 'description': 'd'}]}))
-        p = subprocess.run([sys.executable, str(SCRIPT), 'finish', str(path), '--input', str(receipt)], capture_output=True, text=True)
+    def cli(self, *args, payload=None):
+        if payload is not None:
+            body = self.root / 'cli-input.json'
+            body.write_text(json.dumps(payload))
+            args = args + ('--input', str(body))
+        p = subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads(p.stdout)
+
+    def live_corrections(self, path, count):
+        """Checkpoint and steer through the public commands; return the IDs the review responses carry."""
+        ids = []
+        for n in range(count):
+            self.cli('checkpoint', str(path), payload={'kind': 'finding', 'summary': f'Drift {n}.',
+                                                       'evidence': [{'kind': 'observation', 'ref': f'x{n}', 'description': 'Drift.'}]})
+            out = self.cli('review', str(path), payload={'decision': 'steer', 'reason': f'Drift {n}.', 'message': f'Fix drift {n}.',
+                                                         'assessments': []})
+            self.assertEqual(out['steering'], f'Fix drift {n}.')
+            ids.append(out['intervention_id'])
+        return ids
+
+    def test_native_finish_acknowledges_corrections_one_by_one(self):
+        path, _ = self.start()
+        self.cli('prepare', str(path))
+        ids = self.live_corrections(path, 2)
+        self.assertTrue(all(isinstance(i, str) for i in ids))
+        self.cli('checkpoint', str(path), payload={'kind': 'finding', 'summary': 'Fine.'})
+        self.assertIsNone(self.cli('review', str(path), payload={'decision': 'observe', 'reason': 'Aligned.', 'assessments': []})['intervention_id'])
+        # The host delivered and applied only the first correction, so it lists that ID.
+        self.cli('finish', str(path), payload={'status': 'complete', 'summary': 'done', 'steering_applied': [ids[0]],
+                                               'evidence': [{'kind': 'document', 'ref': 'r', 'description': 'd'}]})
         final = {r['intervention_event']: r['delivery'] for r in pi.query(runner.ledger_path(path), type='intervention')}
         self.assertEqual(final, {ids[0]: 'applied', ids[1]: 'next-attempt'})
         state = runner.load(path)
         self.assertEqual(runner.find_event(state, state['pending']['ref'])['status'], 'continue')
         with self.assertRaisesRegex(ValueError, 'steering_applied must be'):
             runner.steering_dispositions(state, {'steering_applied': 'yes'})
+
+    def test_native_finish_true_covers_every_live_correction(self):
+        path, _ = self.start()
+        self.cli('prepare', str(path))
+        ids = self.live_corrections(path, 2)
+        self.cli('finish', str(path), payload={'status': 'complete', 'summary': 'done', 'steering_applied': True,
+                                               'evidence': [{'kind': 'document', 'ref': 'r', 'description': 'd'}]})
+        final = {r['intervention_event']: r['delivery'] for r in pi.query(runner.ledger_path(path), type='intervention')}
+        self.assertEqual(final, {i: 'applied' for i in ids})
+        state = runner.load(path)
+        self.assertEqual(runner.find_event(state, state['pending']['ref'])['status'], 'complete')
+
+    def test_next_attempt_prompt_carries_only_outstanding_corrections(self):
+        path, _ = self.start()
+        self.cli('prepare', str(path))
+        ids = self.live_corrections(path, 5)
+        self.cli('finish', str(path), payload={'status': 'complete', 'summary': 'done', 'steering_applied': ids[1:],
+                                               'evidence': [{'kind': 'document', 'ref': 'r', 'description': 'd'}]})
+        state = runner.load(path)
+        evidence = runner.find_event(state, state['pending']['ref'])['evidence']
+        self.cli('review', str(path), payload={'decision': 'revise', 'reason': 'Unfinished.', 'message': 'Finish the outstanding correction.',
+                                               'assessments': [{'intent_id': i['id'], 'status': 'planned', 'evidence_ids': evidence,
+                                                                'reason': 'fixture'} for i in runner.intents(state)]})
+        prompt = self.cli('prepare', str(path))['prompt']
+        context = json.loads(prompt.split('# Current build context\n', 1)[1].split('\n\nReturn a stage receipt', 1)[0])
+        self.assertEqual([s['message'] for s in context['steering']], ['Fix drift 0.', 'Finish the outstanding correction.'])
+        self.assertEqual(context['steering'][0]['id'], ids[0])
+        self.assertNotIn('applied', context['steering'][0])
 
     def test_outcome_recorded_when_the_assessing_run_predates_revision_ids(self):
         earlier = self.adopted_run(self.root / 'home')
