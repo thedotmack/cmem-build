@@ -1,0 +1,18 @@
+---
+name: cmem-build
+description: Own an agreed human intention through research, planning, implementation, review, authorized release and verified delivery, with Prompt Intelligence learning throughout.
+---
+
+# CMEM Build
+
+Own the human's intention, not a checklist. If the human is exploring, use Idea to discuss and look up whether and what to build, then capture the agreed Intent Spec as short bullets. If the human already requested a build, don't manufacture an approval ritual. Respect their authorized endpoint.
+
+Use Research for technical discovery, Make Plan to synthesize it, Do to implement with independent verification, Babysit to resolve CI and review, Release to deliver, and Childhood to verify the delivered outcome. Read the individual stage skills from this plugin; reuse completed work and use fresh agents for distinct work and independent review. Don't use a full build to design this skill recursively.
+
+Use Claude-Mem `work_state_write` / `work_state_read` as the visible tracker when available. One uniquely identified list per build: attach the intent, phase artifacts, PR, release receipt and evidence; save before context changes. Do not claim a tracker write succeeded without a receipt. Do not introduce Claude-Mem infrastructure as a build dependency.
+
+The bundled runner `scripts/cmem_build.py` (relative to this skill) owns the machine-readable receipts, exact effective prompt snapshots, independent observer calls, intent evaluation and post-run learning. See [runtime guide](../../docs/RUNTIME.md). Prepare the request and intent as files, initialize with the authorized endpoint, and run with a trusted host adapter, or use the native host agent workflow with `checkpoint`/`finish` receipts when the adapter isn't available. Do not silently substitute a same-context reviewer for a fresh one. When a host cannot accept mid-turn steering, act at the next safe checkpoint and disclose that limitation.
+
+Prompt Intelligence reads the recorded behavior, stays silent when aligned, and intervenes only when it can materially help. At checkpoints independently verify intent coverage against evidence. Once the work reaches its authorized endpoint, review the outcome once; record a minimal evidence-backed skill proposal or no change. Never silently apply a proposed skill revision, change user intent or extend release permissions. A verified phase is not the same thing as a verified outcome.
+
+Return the actual deliverables, verified intentions, pending or blocked intentions, and the learning record. Do not claim to have released or learned from anything not actually executed.

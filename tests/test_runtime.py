@@ -1,0 +1,110 @@
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT=Path(__file__).resolve().parents[1]
+SCRIPT=ROOT/'skills/cmem-build/scripts/cmem_build.py'
+SPEC=importlib.util.spec_from_file_location('cmem_build',SCRIPT)
+b=importlib.util.module_from_spec(SPEC);SPEC.loader.exec_module(b)
+FIXTURE=ROOT/'tests/fixture_adapter.py'
+
+class RuntimeTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.root=Path(self.tmp.name)
+        self.req=self.root/'request.md';self.req.write_text('Create a verified synthetic artifact.')
+        self.intent=self.root/'intent.md';self.intent.write_text('- Deliver the requested artifact.\n- Verify it independently.\n')
+    def tearDown(self):self.tmp.cleanup()
+    def start(self,endpoint='childhood'):
+        self.path=b.init(self.req,self.intent,self.root,endpoint,self.root/'home');return b.load(self.path)
+    def stage(self,state,status='complete',kind='document'):
+        b.prepare(self.path,state)
+        b.record_result(self.path,state,{'status':status,'summary':'fixture','evidence':[{'kind':kind,'ref':'fixture:result','description':'fixture only'}]})
+    def review(self,s,decision='accept',status='planned'):
+        e=b.find_event(s,s['pending']['ref'])['evidence']
+        return {'decision':decision,'reason':'fixture review','message':'Fix the output','assessments':[{'intent_id':i['id'],'status':status,'evidence_ids':e,'reason':'fixture'} for i in b.intents(s)]}
+    def test_full_subprocess_build_and_learning(self):
+        self.start()
+        p=subprocess.run([sys.executable,str(SCRIPT),'run',str(self.path),'--agent',json.dumps([sys.executable,str(FIXTURE),'agent']),'--reviewer',json.dumps([sys.executable,str(FIXTURE),'reviewer']),'--timeout','15','--review-timeout','15'],capture_output=True,text=True,timeout=40)
+        self.assertEqual(p.returncode,0,p.stderr)
+        r=json.loads(p.stdout);s=b.load(self.path)
+        self.assertEqual(r['status'],'endpoint-reached');self.assertEqual(r['verified'],2)
+        self.assertEqual(len(s['results']),6)
+        self.assertEqual(len(list((self.path/'artifacts').glob('*.md'))),6)
+        self.assertEqual(sum(e['kind']=='steering-sent' for e in s['events']),1)
+        self.assertEqual(r['learning']['decision'],'propose');self.assertIn('Inspect the requested artifact',r['learning']['after'])
+        self.assertFalse(r['learning']['applied'])
+        self.assertTrue((self.path/'learning.json').exists())
+        with self.assertRaisesRegex(ValueError,'already'):b.record_learning(self.path,s,r['learning'])
+        # Adopt into a temporary source checkout only; never modify installed skills.
+        root=self.root/'adopt';target=root/'do'/'SKILL.md';target.parent.mkdir(parents=True)
+        target.write_text(r['learning']['before'])
+        b.adopt(self.path,s,root);self.assertEqual(target.read_text(),r['learning']['after'])
+        self.assertTrue(b.load(self.path)['learning']['applied'])
+        with self.assertRaises(ValueError):b.adopt(self.path,s,root)
+        # Link the next build to its prior revision; here source was not adopted into the installed skills.
+        next_path=b.init(self.req,self.intent,self.root,'research',self.root/'home',self.path)
+        prior=b.load(next_path)['previous_learning'];self.assertEqual(prior['run_id'],s['run_id']);self.assertFalse(prior['version_matches'])
+    def test_plan_endpoint_and_no_false_fulfillment(self):
+        s=self.start('make-plan')
+        for _ in range(2):
+            self.stage(s);b.apply_review(self.path,s,self.review(s))
+        self.assertEqual(s['status'],'endpoint-reached');self.assertEqual(b.report(s)['verified'],0)
+        with self.assertRaises(ValueError):b.prepare(self.path,s)
+    def test_cannot_verify_from_planning(self):
+        s=self.start();self.stage(s,kind='test')
+        with self.assertRaisesRegex(ValueError,'actual execution'):b.apply_review(self.path,s,self.review(s,status='verified'))
+        self.assertEqual(s['stage_index'],0);self.assertIsNotNone(s['pending'])
+    def test_cannot_accept_incomplete_or_missing_assessments(self):
+        s=self.start();self.stage(s,status='continue')
+        with self.assertRaisesRegex(ValueError,'non-complete'):b.apply_review(self.path,s,self.review(s))
+        s=self.start();self.stage(s);d=self.review(s);d['assessments'].pop()
+        with self.assertRaisesRegex(ValueError,'every current'):b.apply_review(self.path,s,d)
+    def test_bad_evidence_ref(self):
+        s=self.start();self.stage(s);d=self.review(s);d['assessments'][0]['evidence_ids']=['invented']
+        with self.assertRaisesRegex(ValueError,'unknown'):b.apply_review(self.path,s,d)
+    def test_no_receipt_no_completion_and_no_double_dispatch(self):
+        s=self.start()
+        with self.assertRaises(ValueError):b.record_result(self.path,s,{'status':'complete','summary':'no dispatch','evidence':[]})
+        b.prepare(self.path,s)
+        with self.assertRaisesRegex(ValueError,'previous dispatch'):b.prepare(self.path,s)
+        with self.assertRaisesRegex(ValueError,'needs evidence'):b.record_result(self.path,s,{'status':'complete','summary':'no evidence','evidence':[]})
+    def test_intent_revision_retains_history(self):
+        s=self.start();old=b.intents(s)[0]['id'];self.intent.write_text('- Deliver the requested artifact.\n- Verify the new behavior.\n')
+        b.revise_intent(self.path,s,self.intent,'Human changed second intention')
+        self.assertEqual(b.intents(s)[0]['id'],old);self.assertEqual(b.intents(s)[1]['id'],'I03');self.assertEqual(len(s['intent_versions']),2)
+    def test_final_unmet_intent_blocks(self):
+        s=self.start()
+        for stage in b.STAGES:
+            self.stage(s,kind='test' if stage not in ('research','make-plan') else 'document')
+            b.apply_review(self.path,s,self.review(s,status='planned'))
+        self.assertEqual(s['status'],'blocked');self.assertEqual(b.report(s)['verified'],0)
+    def test_source_snapshot_integrity(self):
+        s=self.start();(self.path/'skills/research.md').write_text('tampered')
+        with self.assertRaisesRegex(ValueError,'snapshot changed'):b.prepare(self.path,s)
+    def test_stale_proposal_refused(self):
+        s=self.start('research');self.stage(s);b.apply_review(self.path,s,self.review(s))
+        before=b.read_skill(self.path,'research',s)
+        b.record_learning(self.path,s,{'decision':'propose','reason':'fixture','alternative':'unknown','next_test':'next test','skill':'research','new_text':before+'\nNew test.\n','instruction_excerpt':'Use fresh agents','evidence_ids':[s['results'][0]['result']]})
+        root=self.root/'adopt';p=root/'research'/'SKILL.md';p.parent.mkdir(parents=True);p.write_text('changed since run')
+        with self.assertRaisesRegex(ValueError,'stale'):b.adopt(self.path,s,root)
+    def test_protected_skill_not_learnable(self):
+        s=self.start('research');self.stage(s);b.apply_review(self.path,s,self.review(s))
+        with self.assertRaisesRegex(ValueError,'executed stage'):
+            b.record_learning(self.path,s,{'decision':'propose','reason':'fixture','alternative':'unknown','next_test':'next','skill':'prompt-intelligence','new_text':'bad','evidence_ids':[s['results'][0]['result']]})
+    def test_run_lock_and_status(self):
+        s=self.start()
+        with b.lock(self.path):
+            with self.assertRaisesRegex(ValueError,'locked'):
+                with b.lock(self.path):pass
+            p=subprocess.run([sys.executable,str(SCRIPT),'status',str(self.path)],capture_output=True,text=True)
+            self.assertEqual(p.returncode,0,p.stderr)
+    def test_plugin_manifest_skill_names(self):
+        m=json.loads((ROOT/'.claude-plugin/plugin.json').read_text());self.assertEqual(m['name'],'cmem-build')
+        for name in ['cmem-build','idea','intent',*b.STAGES,'prompt-intelligence','prompt-designer','prompt-audit']:
+            self.assertIn('\nname: '+name+'\n',(ROOT/'skills'/name/'SKILL.md').read_text())
+
+if __name__=='__main__':unittest.main()

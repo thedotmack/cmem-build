@@ -1,0 +1,20 @@
+"""Synthetic subprocess adapter, never represents a real build."""
+import json,sys
+
+def emit(o):print(json.dumps(o),flush=True)
+x=json.loads(sys.stdin.readline())
+if sys.argv[1]=='agent':
+    stage=x['stage']
+    if stage=='do':
+        emit({'type':'event','kind':'finding','summary':'Synthetic: candidate only edits a plan; actual artifact missing.','evidence':[{'kind':'observation','ref':'fixture:wrong-artifact','description':'Only a plan was edited.'}]})
+        msg=json.loads(sys.stdin.readline())
+        if msg.get('type')!='steer':raise SystemExit(2)
+        assert 'actual artifact' in msg['message']
+    emit({'type':'result','status':'complete','summary':'Synthetic completed '+stage,'steering_applied':stage=='do','evidence':[{'kind':'test' if stage in ('do','babysit','release','childhood') else 'document','ref':'fixture:'+stage,'description':'Synthetic proof for '+stage}]})
+elif x['type']=='live':
+    emit({'decision':'steer','reason':'Synthetic outcome drift','message':'Produce and independently test the actual artifact.','assessments':[]})
+elif x['type']=='stage':
+    emit({'decision':'accept','reason':'Fixture confirms stage receipt.','assessments':[{'intent_id':i['id'],'status':'planned' if x['stage'] in ('research','make-plan') else 'verified','evidence_ids':x['event']['evidence'],'reason':'Synthetic evidence only.'} for i in x['intentions']]})
+else:
+    s=x['stage_skills']['do']
+    emit({'decision':'propose','skill':'do','reason':'Synthetic plan-only behavior','pattern':'proxy completion','hypothesis':'A missing artifact might be obscured by a plan update.','instruction_excerpt':'A changed commit or completed checklist is not evidence of the requested outcome.','alternative':'Fixture is not evidence about actual Claude-Mem builds.','next_test':'Compare real artifact and tests in the next comparable run.','new_text':s+'\nInspect the requested artifact before reporting completion.\n','evidence_ids':[e['id'] for e in x['history'] if e['kind']=='intervention']})

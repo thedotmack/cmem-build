@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.venv/
+.cmem-build/
+*.egg-info/
+# Run outputs and receipts are private; never commit them
+cmem-build-runs/
+runs/
+**/learning.json
+**/state.json
+original-request-and-human-clarifications.md
+*-receipt.json
+*.receipt.json
+.env
