@@ -259,6 +259,52 @@ class RuntimeTest(unittest.TestCase):
         root=self.root/'adopt';p=root/'research'/'SKILL.md';p.parent.mkdir(parents=True);p.write_text('changed since run')
         with self.assertRaisesRegex(ValueError,'stale'):b.adopt(self.path,s,root)
 
+    def test_removing_only_final_newline_is_not_a_revision(self):
+        state = self.start('research')
+        self.stage(state)
+        b.apply_review(self.path, state, self.review(state))
+        before = b.read_skill(self.path, 'research', state)
+        self.assertTrue(before.endswith('\n'))
+        with self.assertRaisesRegex(ValueError, 'change its text'):
+            b.record_learning(self.path, state, {
+                'decision': 'propose', 'skill': 'research', 'new_text': before[:-1],
+                'reason': 'Fixture review.', 'alternative': 'Unknown.', 'next_test': 'Compare outcomes.',
+                'instruction_excerpt': 'Use fresh agents', 'evidence_ids': [state['results'][0]['result']],
+                'pillar_check': {'status': 'pass', 'reason': 'Fixture review.'}})
+
+    def test_previous_run_recognizes_adopted_crlf_revision(self):
+        state = self.start('research')
+        self.stage(state)
+        b.apply_review(self.path, state, self.review(state))
+        revised = b.read_skill(self.path, 'research', state) + '\nCite the observed outcome.\r\n'
+        answer = {'decision': 'propose', 'skill': 'research', 'new_text': revised,
+                  'reason': 'Fixture review.', 'alternative': 'Unknown.', 'next_test': 'Compare outcomes.',
+                  'instruction_excerpt': 'Use fresh agents', 'evidence_ids': [state['results'][0]['result']],
+                  'pillar_check': {'status': 'pass', 'reason': 'Fixture review.'}}
+        record = b.record_learning(self.path, state, answer)
+        skills = shutil.copytree(b.SKILLS, self.root / 'plugin' / 'skills')
+        shutil.copy(b.SKILLS.parent / 'PILLARS.md', skills.parent)
+        b.adopt(self.path, state, skills)
+        self.assertEqual(record['pillar_check']['new_sha256'], b.digest(revised))
+        self.assertEqual((skills / 'research' / 'SKILL.md').read_bytes(), revised.encode())
+
+        runner = skills / SCRIPT.relative_to(b.SKILLS)
+        result = subprocess.run([sys.executable, str(runner), 'init', '--request', str(self.req),
+                                 '--intent', str(self.intent), '--cwd', str(self.root), '--endpoint', 'research',
+                                 '--home', str(self.root / 'home'), '--previous-run', str(self.path)],
+                                check=True, capture_output=True, text=True)
+        self.path = Path(result.stdout.strip())
+        state = b.load(self.path)
+        self.assertTrue(state['previous_learning']['version_matches'])
+        self.stage(state)
+        self.assertTrue(b.review_payload(self.path, state)['effective_prompt'].startswith(revised))
+        b.apply_review(self.path, state, self.review(state))
+        refs = [state['results'][0]['result']]
+        assessment = {'status': 'improved', 'reason': 'The receipt cites the outcome.', 'evidence_ids': refs}
+        followup = b.record_learning(self.path, state, {**answer, 'decision': 'unchanged',
+                                     'evidence_ids': refs, 'prior_assessment': assessment})
+        self.assertEqual(followup['prior_assessment']['status'], 'improved')
+
     def test_manual_learning_and_apply_require_a_pass_for_the_exact_text(self):
         state = self.start('research')
         self.stage(state)
