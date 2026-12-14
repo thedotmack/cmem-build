@@ -6,7 +6,7 @@
 
 # CMEM Build
 
-One build skill, from idea to verified human intent. A standalone, versioned suite adapted from the Claude-Mem build flow.
+One build skill, from idea to verified human intent. A versioned suite adapted from the Claude-Mem build flow, running with Claude-Mem as its required engine.
 
 **Idea → Intent → Research → Make Plan → Do → Babysit → Release → Childhood**
 
@@ -19,7 +19,7 @@ Prompt Intelligence inspects material events in fresh contexts, steers when usef
 - [Runtime and adapter guide](docs/RUNTIME.md)
 - [Upstream provenance](docs/PROVENANCE.md)
 
-Load this checkout as a standalone Claude Code plugin, e.g. `claude --plugin-dir /absolute/path/to/cmem-build`, then invoke `/cmem-build:cmem-build` with your objective. The stage skills can also be used individually. Use Python 3.10+ for the bundled runner. The included Codex adapter uses an existing authenticated CLI; native host subagents can use checkpoint mode. No service, new model subscription, or Claude-Mem schema change is required. Work State is used when available.
+Load this checkout as a standalone Claude Code plugin, e.g. `claude --plugin-dir /absolute/path/to/cmem-build`, then invoke `/cmem-build:cmem-build` with your objective. The stage skills can also be used individually. Use Python 3.10+ for the bundled runner. The included Codex adapter uses an existing authenticated CLI; native host subagents can use checkpoint mode. Claude-Mem is the required engine and runs in the host; CMEM Build adds no other service, needs no new model subscription, and changes no Claude-Mem schema.
 
 ## Test
 

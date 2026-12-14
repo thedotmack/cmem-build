@@ -20,8 +20,9 @@ Record what the audit checked, its findings and any correction with the change.
 
 ## Open items
 
-[Issue #19](https://github.com/thedotmack/cmem-build/issues/19) tracks three open items for Pillar 2.
+[Issue #19](https://github.com/thedotmack/cmem-build/issues/19) tracks the remaining open items for Pillar 2.
 
-1. The [build skill](skills/cmem-build/SKILL.md) says “Do not introduce Claude-Mem infrastructure as a build dependency” and uses `work_state_write` and `work_state_read` as a tracker. The [runtime guide](docs/RUNTIME.md) says “No mandatory new MCP service is created.”
-2. The runner carries `prior_results` and `steering` between attempts. The boundary between those within-run receipts and Claude-Mem’s cross-session memory needs clarification.
-3. Whether a fresh `codex exec` stage subagent starts with Claude-Mem timelines depends on the host’s installation.
+Resolved: the [build skill](skills/cmem-build/SKILL.md) now names Claude-Mem as the required engine running underneath and no longer uses `work_state_write` and `work_state_read` as a tracker. The [runtime guide](docs/RUNTIME.md) now says Claude-Mem is required and already running in the host, and that no other service is added.
+
+1. The runner carries `prior_results` and `steering` between attempts. The boundary between those within-run receipts and Claude-Mem’s cross-session memory needs clarification.
+2. Whether a fresh `codex exec` stage subagent starts with Claude-Mem timelines depends on the host’s installation.

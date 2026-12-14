@@ -8,7 +8,7 @@ The runtime is Python 3.10+ with no third-party packages. Use absolute paths to 
 
 ## Run using Codex
 
-Use an existing authenticated Codex CLI, with its configured model. No model credentials or API charges are provisioned by this package. The adapter starts a fresh `codex exec` context for each stage attempt and each independent review. Research, planning and reviews use read-only sandbox mode, implementation uses workspace-write. Network or deployment restrictions may block the build; never bypass them. Research and planning agents return the complete deliverable in `artifact` for the runner to save. The host can attach the saved plan to Work State or materialize it in the project separately. Configure a trusted host adapter for tasks that need other capabilities.
+Use an existing authenticated Codex CLI, with its configured model. No model credentials or API charges are provisioned by this package. The adapter starts a fresh `codex exec` context for each stage attempt and each independent review. Research, planning and reviews use read-only sandbox mode, implementation uses workspace-write. Network or deployment restrictions may block the build; never bypass them. Research and planning agents return the complete deliverable in `artifact` for the runner to save. The host can materialize the saved plan in the project separately. Configure a trusted host adapter for tasks that need other capabilities.
 
 Set `CMEM_CODEX_MODEL` to use one model for the whole build. A nonempty `CMEM_CODEX_AGENT_MODEL` takes precedence for stage agents, and a nonempty `CMEM_CODEX_REVIEWER_MODEL` takes precedence for live, stage and learning reviews. Set `CMEM_CODEX_REASONING_EFFORT` independently for both roles. With no applicable override, Codex uses its configured value.
 
@@ -67,9 +67,9 @@ If a stage or learning reviewer exits successfully with an invalid answer, inclu
 
 Live calls are bounded (default three per attempt) and deduplicate identical material checkpoints; remaining checkpoints are kept for the final review. No polling of product state. An unavailable reviewer is a coverage gap, not successful verification. Stage review is mandatory. An accepted Childhood result with unmet intentions leaves the run blocked, not done. `status` reports verified count, percent and individual dispositions, including contradictions and unverified items.
 
-## Work State integration
+## Claude-Mem underneath
 
-The skill mirrors concise stage checkpoints and linked work products through native `work_state_write` when available. Read the same named list when resuming in a fresh host conversation. Keep the build ID and receipt path attached. The runner's private receipts preserve precise prompts, provenance, reviews and learning; they are not another cloud work tracker. No mandatory new MCP service is created. The standalone Codex adapter has no automatic Claude-Mem write bridge: if tools are unavailable, the host must disclose the missing mirror rather than invent a receipt.
+Claude-Mem is required. It is already running in the host, records observations on its own, supplies timelines to each stage and subagent, and carries context from one session to the next. CMEM Build does not write observations to Claude-Mem, mirror checkpoints into it, or keep its own memory, tracker or cross-session handoff. No service other than Claude-Mem is added. The runner's private receipts preserve precise prompts, provenance, reviews and learning as evidence for that run; they are not a cross-session memory.
 
 ## Learning and skill releases
 
