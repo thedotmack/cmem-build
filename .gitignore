@@ -8,6 +8,7 @@ cmem-build-runs/
 runs/
 **/learning.json
 **/state.json
+**/prompt-intelligence/ledger.jsonl
 original-request-and-human-clarifications.md
 *-receipt.json
 *.receipt.json

@@ -35,13 +35,13 @@ RECORD_TYPES = {
     'intervention': ('stage', 'message', 'delivery'),
     'learning_proposal': ('decision', 'reason', 'evidence_ids', 'pattern', 'hypothesis', 'next_test'),
     'skill_revision': ('skill', 'base_sha256', 'new_sha256'),
-    'revision_outcome': ('revision_run_id', 'status', 'reason', 'evidence_ids'),
+    'revision_outcome': ('revision_id', 'skill', 'status', 'reason', 'evidence_ids'),
 }
 DECISIONS = {
     'verdict': ('observe', 'steer', 'accept', 'revise', 'blocked'),
     'learning_proposal': ('unchanged', 'propose'),
 }
-DELIVERIES = ('recorded', 'sent', 'deferred', 'next-attempt')
+DELIVERIES = ('recorded', 'sent', 'deferred', 'next-attempt', 'applied')
 OUTCOMES = ('improved', 'regressed', 'inconclusive', 'not-comparable')
 MAX_TEXT = 400_000
 
@@ -65,8 +65,18 @@ def _text(value, field):
     return value
 
 
-def validate(record_type: str, fields: dict) -> dict:
-    """Return a complete record for record_type, or raise LedgerError."""
+def _id(value, field):
+    if not isinstance(value, str) or not value.strip() or len(value) > 200:
+        raise LedgerError(f'{field} must be a nonempty string of at most 200 characters.')
+    return value
+
+
+def validate(record_type: str, fields: dict, *, record_id: str | None = None, at: str | None = None) -> dict:
+    """Return a complete record for record_type, or raise LedgerError.
+
+    record_id and at let a host that queued the record earlier write it later
+    with the same identity; record() then writes it at most once.
+    """
     if record_type not in RECORD_TYPES:
         raise LedgerError(f'Unknown record type {record_type!r}. Use one of: {", ".join(RECORD_TYPES)}.')
     if not isinstance(fields, dict):
@@ -77,8 +87,9 @@ def validate(record_type: str, fields: dict) -> dict:
     missing = [k for k in ('source', 'run_id', *RECORD_TYPES[record_type]) if fields.get(k) in (None, '')]
     if missing:
         raise LedgerError(f'{record_type} record is missing: {", ".join(missing)}.')
-    _text(fields['source'], 'source')
-    _text(fields['run_id'], 'run_id')
+    for key in ('source', 'run_id', 'skill', 'revision_id', 'intent_id', 'stage'):
+        if key in fields and fields[key] is not None:
+            _id(fields[key], key)
     if record_type in DECISIONS and fields['decision'] not in DECISIONS[record_type]:
         raise LedgerError(f'{record_type} decision must be one of: {", ".join(DECISIONS[record_type])}.')
     if record_type == 'intervention':
@@ -91,10 +102,13 @@ def validate(record_type: str, fields: dict) -> dict:
         missing = [k for k in ('skill', 'base_sha256', 'new_sha256') if not fields.get(k)]
         if missing:
             raise LedgerError(f'A proposed revision needs: {", ".join(missing)}.')
-    for key in ('evidence_ids',):
-        if key in fields and not isinstance(fields[key], list):
-            raise LedgerError(f'{key} must be a list.')
-    record = {'schema': SCHEMA, 'id': uuid.uuid4().hex, 'at': _now(), 'type': record_type, **fields}
+    if 'evidence_ids' in fields and (not isinstance(fields['evidence_ids'], list)
+                                     or not all(isinstance(x, str) for x in fields['evidence_ids'])):
+        raise LedgerError('evidence_ids must be a list of strings.')
+    if record_type == 'verdict' and not isinstance(fields['assessments'], dict):
+        raise LedgerError('assessments must be an object keyed by intention id.')
+    record = {'schema': SCHEMA, 'id': _id(record_id, 'record_id') if record_id is not None else uuid.uuid4().hex,
+              'at': _text(at, 'at') if at is not None else _now(), 'type': record_type, **fields}
     try:
         json.dumps(record, ensure_ascii=False)
     except (TypeError, ValueError) as err:
@@ -102,17 +116,74 @@ def validate(record_type: str, fields: dict) -> dict:
     return record
 
 
-def record(ledger, record_type: str, **fields) -> dict:
-    """Validate and append one record. Returns the stored record."""
-    row = validate(record_type, fields)
+def _write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise LedgerError('The ledger write made no progress.')
+        view = view[written:]
+
+
+def _drop_torn_tail(fd):
+    """Remove a partial last line left by an interrupted append."""
+    size = os.lseek(fd, 0, os.SEEK_END)
+    if size == 0:
+        return
+    os.lseek(fd, size - 1, os.SEEK_SET)
+    if os.read(fd, 1) == b'\n':
+        return
+    keep, chunk = 0, 65536
+    pos = size
+    while pos > 0:
+        start = max(0, pos - chunk)
+        os.lseek(fd, start, os.SEEK_SET)
+        block = os.read(fd, pos - start)
+        cut = block.rfind(b'\n')
+        if cut >= 0:
+            keep = start + cut + 1
+            break
+        pos = start
+    os.ftruncate(fd, keep)
+
+
+def _has_id(fd, record_id):
+    os.lseek(fd, 0, os.SEEK_SET)
+    needle = json.dumps(record_id)
+    with os.fdopen(os.dup(fd), 'r', encoding='utf-8') as f:
+        for line in f:
+            if needle in line:
+                try:
+                    if json.loads(line).get('id') == record_id:
+                        return True
+                except ValueError:
+                    continue
+    return False
+
+
+def record(ledger, record_type: str, *, record_id: str | None = None, at: str | None = None, **fields) -> dict:
+    """Validate and append one complete line. Returns the stored record.
+
+    With record_id, a record already in the ledger under that id is not written again.
+    """
+    row = validate(record_type, fields, record_id=record_id, at=at)
     path = Path(ledger).expanduser()
     path.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps(row, ensure_ascii=False, sort_keys=True) + '\n'
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    line = (json.dumps(row, ensure_ascii=False, sort_keys=True) + '\n').encode('utf-8')
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         if fcntl:
             fcntl.flock(fd, fcntl.LOCK_EX)
-        os.write(fd, line.encode('utf-8'))
+        if os.name == 'posix' and os.fstat(fd).st_mode & 0o077:
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError as err:
+                raise LedgerError(f'{path} is readable by others and its mode cannot be set to 0600: {err}') from err
+        _drop_torn_tail(fd)
+        if record_id is not None and _has_id(fd, record_id):
+            return row
+        os.lseek(fd, 0, os.SEEK_END)
+        _write_all(fd, line)
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -149,10 +220,14 @@ def query(ledger, *, type: str | None = None, run_id: str | None = None,
 
 
 def skill_history(ledger, skill: str, limit: int = 10) -> dict:
-    """Return the newest proposals, adopted revisions and their outcomes for one skill."""
+    """Return the newest proposals, adopted revisions and their outcomes for one skill.
+
+    An outcome belongs to a revision through the revision record's id, so runs
+    that share a run_id across hosts cannot mix their outcomes.
+    """
     revisions = query(ledger, type='skill_revision', skill=skill, limit=limit)
-    revised_runs = {r['run_id'] for r in revisions}
-    outcomes = [o for o in query(ledger, type='revision_outcome') if o['revision_run_id'] in revised_runs]
+    revision_ids = {r['id'] for r in revisions}
+    outcomes = [o for o in query(ledger, type='revision_outcome', skill=skill) if o.get('revision_id') in revision_ids]
     return {'skill': skill,
             'proposals': query(ledger, type='learning_proposal', skill=skill, limit=limit),
             'revisions': revisions,
