@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -215,6 +216,18 @@ class RuntimeTest(unittest.TestCase):
             self.assertEqual(p.returncode,0,p.stderr)
     def test_plugin_manifest_skill_names(self):
         m=json.loads((ROOT/'.claude-plugin/plugin.json').read_text());self.assertEqual(m['name'],'cmem-build')
+        self.assertRegex(m['version'], r'\A(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}\Z')
+        pyproject = (ROOT / 'pyproject.toml').read_text(encoding='utf-8')
+        try:
+            import tomllib
+        except ModuleNotFoundError:  # Python 3.10
+            project = pyproject.split('[project]', 1)[1].split('\n[', 1)[0]
+            version = re.search(r"""(?m)^[ \t]*version[ \t]*=[ \t]*["']([^"'\n]+)["']""", project)
+            self.assertIsNotNone(version, 'missing [project].version in pyproject.toml')
+            project_version = version.group(1)
+        else:
+            project_version = tomllib.loads(pyproject)['project']['version']
+        self.assertEqual(project_version, m['version'])
         for name in ['cmem-build','idea','intent',*b.STAGES,'prompt-intelligence','prompt-designer','prompt-audit']:
             self.assertIn('\nname: '+name+'\n',(ROOT/'skills'/name/'SKILL.md').read_text())
 
