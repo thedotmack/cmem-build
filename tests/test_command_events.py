@@ -27,7 +27,7 @@ class CommandEventTest(unittest.TestCase):
         observations = [
             ('grep', "grep -E 'red|blue' file", 1),
             ('rg', '/usr/bin/rg absent', 1),
-            ('egrep', "/bin/bash -lc 'egrep absent file'", 1),
+            ('egrep', ['/bin/bash', '-lc', "CI=1 rtk proxy sh -c 'LANG=C egrep absent file'"], 1),
             ('fgrep', ['sh', '-c', 'fgrep absent file'], 1),
             ('diff', 'diff old new', 1),
             ('test', 'test -e missing', 1),
@@ -47,10 +47,29 @@ class CommandEventTest(unittest.TestCase):
             ('multiline', 'grep x file\nfalse', 1),
             ('substitution', 'rg "$(make pattern)$" README.md', 1),
             ('variable', 'rg "$pattern" README.md', 1),
+            ('inner-variable', r'rtk proxy sh -c "grep \$pattern file"', 1),
             ('anchor-compound', 'rg "TODO$" README.md && make check', 1),
             ('unknown', None, 1),
         ]
-        skipped = [('success', 'test -f file', 0), ('duplicate', '/bin/grep other file', 1)]
+        for ident, script in [
+            ('negated', '! test -d .'),
+            ('pipeline', 'grep x file | test -d .'),
+            ('and', 'grep x file && make check'),
+            ('or', 'grep x file || make check'),
+            ('semicolon', 'grep x file; make check'),
+            ('substitution', 'grep "$(make pattern)" file'),
+            ('backticks', 'grep `make pattern` file'),
+            ('unknown-wrapper', 'exec grep x file'),
+            ('malformed', "grep 'x"),
+        ]:
+            command = ['rtk', 'proxy', '/bin/bash', '-lc', script]
+            for attempt in (1, 2):
+                findings.append((f'proxy-{ident}-{attempt}', command, 1))
+        skipped = [
+            ('success', 'test -f file', 0),
+            ('duplicate', '/bin/grep other file', 1),
+            ('nested-repeat', "CI=1 rtk proxy rtk proxy sh -c 'LANG=C /bin/egrep other file'", 1),
+        ]
         events = command_events(observations + findings + skipped,
                                 {'helper': 'sh: 1: rtk: not found\n'})
         expected = {f'codex:thread:{ident}': kind
@@ -122,11 +141,27 @@ class CommandEventTest(unittest.TestCase):
         by_id = {row['id']: row for row in rows}
         observations = [e for e in rows if e['kind'] == 'observation']
         self.assertEqual([by_id[e['evidence'][0]]['ref'] for e in observations],
-                         ['codex:thread:grep', 'codex:thread:retry'])
+                         ['codex:thread:grep'])
+        unreviewed, = [e for e in rows if e['kind'] == 'checkpoint-unreviewed']
+        self.assertEqual(by_id[unreviewed['evidence'][0]]['ref'], 'codex:thread:retry')
         review, = [e for e in rows if e.get('review_type') == 'live']
         finding = by_id[review['source']]
         self.assertEqual(finding['checkpoint_kind'], 'finding')
         self.assertEqual(by_id[finding['evidence'][0]]['ref'], 'codex:thread:unittest')
+
+    def test_proxy_shell_reserves_only_live_review_for_failed_assertion(self):
+        modes, rows = self.run_with_budget([
+            ('search', "rtk proxy bash -lc 'grep -q CMEM /dev/null'", 1),
+            ('assertion', "rtk proxy bash -lc '! test -d .'", 1),
+        ], budget=1)
+        self.assertEqual(modes, ['agent', 'live', 'stage'])
+        by_id = {row['id']: row for row in rows}
+        observation, = [e for e in rows if e['kind'] == 'observation']
+        self.assertEqual(by_id[observation['evidence'][0]]['ref'], 'codex:thread:search')
+        review, = [e for e in rows if e.get('review_type') == 'live']
+        finding = by_id[review['source']]
+        self.assertEqual(finding['checkpoint_kind'], 'finding')
+        self.assertEqual(by_id[finding['evidence'][0]]['ref'], 'codex:thread:assertion')
 
     def test_missing_rtk_and_missing_child_share_an_exit_code(self):
         command = 'rtk proxy npm test'
@@ -160,16 +195,13 @@ class CommandEventTest(unittest.TestCase):
         self.assertEqual([(e['checkpoint_kind'], by_id[e['evidence'][0]]['ref']) for e in reviewed],
                          [('finding', 'codex:thread:directory'), ('finding', 'codex:thread:content')])
 
-    def test_retried_finding_preserves_evidence_and_live_budget(self):
+    def test_retried_findings_each_reach_live_review(self):
         modes, rows = self.run_with_budget([
             ('first', 'make check', 2),
             ('retry', "/bin/bash -lc 'CI=1 /usr/bin/make check'", 2),
-            ('required', 'npm test', 127),
         ], budget=2)
         self.assertEqual(modes, ['agent', 'live', 'live', 'stage'])
         by_id = {row['id']: row for row in rows}
         reviewed = [by_id[e['source']] for e in rows if e.get('review_type') == 'live']
         self.assertEqual([by_id[e['evidence'][0]]['ref'] for e in reviewed],
-                         ['codex:thread:first', 'codex:thread:required'])
-        retry, = [e for e in rows if e['kind'] == 'observation']
-        self.assertEqual(by_id[retry['evidence'][0]]['ref'], 'codex:thread:retry')
+                         ['codex:thread:first', 'codex:thread:retry'])

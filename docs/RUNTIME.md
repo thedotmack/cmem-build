@@ -42,15 +42,16 @@ Commands are trusted operator configuration, never sourced from agent output. Fo
 
 Start message: `type: start`, `run_id`, `stage`, `attempt`, `dispatch_id`, `cwd`, `prompt` (exact assembled instructions). The agent may emit `type: event`, `kind: observation|checkpoint|artifact|finding|blocked|human-correction`, `summary`, optional `evidence` array. Each evidence item is `{ "kind": "test", "ref": "command or artifact reference", "description": "actual result" }`. The agent ends with one `type: result`, `status: complete|continue|blocked`, `summary`, `evidence`, and optional `steering_applied: true` only if all received steering was applied. Emit `continue` if more work remains. A cooperative adapter reads `type: steer`, `message` on stdin while active and reacts at safe boundaries. It must not wait indefinitely for a message; many events warrant no correction.
 
-The runner saves observations and their evidence without spending a live review. The Codex adapter recognizes these exits in direct commands and simple shell-wrapped commands, including leading environment assignments and literal search anchors such as `grep TODO$ README.md`.
+The Codex adapter skips leading `VAR=value` assignments in shell text and recursively unwraps `rtk proxy` and `bash` or `sh` with `-c` or `-lc` around one simple command. At each `rtk` it checks for a missing helper before inspecting the child.
 
-| Exit code | Command |
-| --- | --- |
-| 1 | `grep`, `rg`, `egrep`, `fgrep`, `diff`, `test`, `[` |
-| 2 | `ls` |
-| 127 | `rtk` when the shell reports that `rtk` itself was not found |
+| Exit code | Innermost executable or shell syntax | Event per adapter invocation |
+| --- | --- | --- |
+| 1 | `grep`, `rg`, `egrep`, `fgrep`, `diff`, `test`, `[` | One observation per executable basename |
+| 2 | `ls` | One observation |
+| 127 | `rtk` when the shell reports that `rtk` itself is missing | One observation |
+| Any other failure | Includes ambiguous commands such as negation, pipelines, command lists, substitutions and unknown wrappers | Finding eligible for review on every occurrence |
 
-For `rtk proxy COMMAND`, the adapter checks for a missing `rtk` first, then classifies and deduplicates other exits by the basename of `COMMAND`. Within each invocation, the adapter keeps the first observation for each basename and exit code in the table. For other failures, the first occurrence of each known basename and exit code produces a finding eligible for live review. Repeats retain their own Codex item references as observations. Failures with an ambiguous command head, including shell commands negated with `!`, remain eligible for review each time.
+The first observation for each basename and exit code retains its evidence and consumes no live review.
 
 The reviewer is a separate process per invocation: one JSON payload on stdin, one JSON object on stdout, then exit. Live response: `decision: observe|steer`, `reason`, `message` (required if steering), `assessments`. Stage response: `decision: accept|revise|blocked`, `reason`, `message` (required if revising), `assessments`. Each assessment has `intent_id`, `status: unverified|planned|partial|verified|contradicted`, `evidence_ids` (runner event IDs), and `reason`. `accept` requires a current assessment for every intent and a complete agent receipt. Only actual execution evidence can support `verified`; plan coverage is distinct. A reviewer must inspect whether the referenced evidence truly establishes the intent, not simply repeat the agent's assertion. The runner checks structural provenance, not semantic truth.
 

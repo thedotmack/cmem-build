@@ -9,7 +9,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import subprocess
 import sys
 import tempfile
@@ -46,9 +45,10 @@ WORD_PART = r"""
       | "(?:[^"\\`$]|\\[^\n]|\$(?="))*"  # a dollar just before the closing quote is literal
     )
 """
-SIMPLE_COMMAND = re.compile(rf"(?:{WORD_PART}|[ \t\r])*", re.VERBOSE)
-ENV_ASSIGNMENT = re.compile(rf"[ \t\r]*[A-Za-z_][A-Za-z0-9_]*={WORD_PART}*", re.VERBOSE)
-SHELLS = {'sh', 'bash', 'dash', 'ksh', 'zsh'}
+SIMPLE_COMMAND = re.compile(rf"(?:{WORD_PART}|[ \t])*", re.VERBOSE)
+ENV_ASSIGNMENT = re.compile(rf"[ \t]*[A-Za-z_][A-Za-z0-9_]*={WORD_PART}*", re.VERBOSE)
+SHELL_WORD = re.compile(rf"{WORD_PART}+", re.VERBOSE)
+SHELL_PART = re.compile(WORD_PART, re.VERBOSE)
 MISSING_RTK = re.compile(
     r'(?:[^\s:]*/)?(?:sh|bash|dash|ksh|zsh): *(?:(?:line )?\d+: *)?'
     r'(?:rtk: (?:command )?not found|command not found: rtk)'
@@ -56,43 +56,47 @@ MISSING_RTK = re.compile(
 EXIT_ONE_OBSERVATIONS = {'grep', 'rg', 'egrep', 'fgrep', 'diff', 'test', '['}
 
 
-def command_argv(command):
-    """Return the arguments when the exit belongs to a simple command."""
+def unquote_part(match):
+    part = match[0]
+    if part.startswith("'"):
+        return part[1:-1]
+    if part.startswith('"'):
+        return re.sub(r'\\(["\\$`])', r'\1', part[1:-1])
+    return part.removeprefix('\\')
+
+
+def benign_command_head(command, code, output):
+    """Return the executable responsible for a recognized benign exit."""
     if isinstance(command, str):
-        if re.match(r'[ \t]*!(?=[ \t]|\Z)', command) or not SIMPLE_COMMAND.fullmatch(command):
+        if not SIMPLE_COMMAND.fullmatch(command):
             return None
         start = 0
         while assignment := ENV_ASSIGNMENT.match(command, start):
             start = assignment.end()
-        command = shlex.split(command[start:])
+        command = [SHELL_PART.sub(unquote_part, word[0]) for word in SHELL_WORD.finditer(command, start)]
     if not isinstance(command, list) or not command or not all(isinstance(arg, str) for arg in command):
         return None
     head = os.path.basename(command[0])
-    if head in SHELLS:
-        if len(command) == 3 and command[1] in ('-c', '-lc'):
-            return command_argv(command[2])
-        return None
-    return command
+    if head == 'rtk':
+        if code == 127 and isinstance(output, str) and MISSING_RTK.fullmatch(output.strip()):
+            return head
+        if len(command) >= 3 and command[1] == 'proxy':
+            return benign_command_head(command[2:], code, output)
+    if head in ('bash', 'sh') and len(command) == 3 and command[1] in ('-c', '-lc'):
+        return benign_command_head(command[2], code, output)
+    if (code == 1 and head in EXIT_ONE_OBSERVATIONS) or (code == 2 and head == 'ls'):
+        return head
+    return None
 
 
-def emit_command_event(item, ref, seen_failures):
+def emit_command_event(item, ref, seen_observations):
     code = item['exit_code']
-    argv = command_argv(item.get('command'))
-    head = os.path.basename(argv[0]) if argv else None
-    output = item.get('aggregated_output')
-    missing_rtk = (head == 'rtk' and code == 127 and isinstance(output, str)
-                   and MISSING_RTK.fullmatch(output.strip()) is not None)
-    if head == 'rtk' and not missing_rtk and len(argv) >= 3 and argv[1] == 'proxy':
-        head = os.path.basename(argv[2])
-    benign = (missing_rtk or (head == 'ls' and code == 2)
-              or (head in EXIT_ONE_OBSERVATIONS and code == 1))
-    signature = (head, code, benign)
-    repeated = signature in seen_failures
-    if benign and repeated:
-        return
+    head = benign_command_head(item.get('command'), code, item.get('aggregated_output'))
     if head:
-        seen_failures.add(signature)
-    if benign or repeated:
+        signature = (head, code)
+        if signature in seen_observations:
+            return
+        seen_observations.add(signature)
         kind = 'observation'
         summary = f'{head} exited with code {code}.'
     else:
@@ -117,7 +121,7 @@ def execute(prompt,schema,readonly,stream=False,*,role='agent'):
         p=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=sys.stderr,text=True)
         try:
             p.stdin.write(prompt);p.stdin.close();thread='unknown'
-            seen_failures = set()
+            seen_observations = set()
             for line in p.stdout:
                 try: event=json.loads(line)
                 except json.JSONDecodeError: continue
@@ -130,7 +134,7 @@ def execute(prompt,schema,readonly,stream=False,*,role='agent'):
                     if changes:emit({'type':'event','kind':'artifact','summary':json.dumps(changes)[:3000],
                                      'evidence':[{'kind':'observation','ref':ref,'description':'Codex reported file changes; outcome not yet verified.'}]})
                 elif kind=='command_execution' and item.get('exit_code') not in (0,None):
-                    emit_command_event(item, ref, seen_failures)
+                    emit_command_event(item, ref, seen_observations)
             rc=p.wait()
             if rc!=0 or not output.exists():raise RuntimeError(f'Codex exited {rc} without a structured result.')
             return json.loads(output.read_text(encoding='utf-8'))
