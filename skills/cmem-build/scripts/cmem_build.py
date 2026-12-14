@@ -109,8 +109,8 @@ def read_pillars(path, state):
         return ''
     try:
         data = (Path(path) / 'skills' / 'PILLARS.md').read_bytes()
-    except FileNotFoundError:
-        return ''
+    except FileNotFoundError as err:
+        raise ValueError('Run pillars snapshot missing.') from err
     if hashlib.sha256(data).hexdigest() != expected:
         raise ValueError('Run pillars snapshot changed.')
     return data.decode('utf-8')
@@ -279,6 +279,21 @@ def find_event(state,ref):
     return next((x for x in state['events'] if x['id']==ref),None)
 
 
+def pillar_review(path, state, kind):
+    pillars = read_pillars(path, state)
+    if state.get('pillars_sha256') is None:
+        return {'pillars': pillars}
+    disposition = {
+        'live': 'For a violation, steer and give the correction in message.',
+        'stage': 'For a violation, return revise with a correction in message, or blocked.',
+        'learning': ('Review the full new_text. For a compliant proposal, return pillar_check with '
+                     'status "pass" and a reason explaining how the revision respects the pillars. '
+                     'Return unchanged if no compliant revision is justified.'),
+    }[kind]
+    return {'pillars': pillars, 'pillar_instructions':
+            'Check every proposed change against the supplied pillars. Cite each violated pillar in reason. ' + disposition}
+
+
 def review_payload(path,state):
     pending=state['pending']
     if not pending: raise ValueError('No pending review.')
@@ -294,7 +309,7 @@ def review_payload(path,state):
         effective=(Path(path)/dispatch['prompt']).read_text(encoding='utf-8')
         if digest(effective)!=dispatch['prompt_sha256']: raise ValueError('Effective prompt snapshot changed.')
     payload = {'type':pending['type'],'review_skill':read_skill(path,'prompt-intelligence',state),'original_request':(Path(path)/'original-request-and-human-clarifications.md').read_text(encoding='utf-8'),
-            'pillars':read_pillars(path, state),
+            **pillar_review(path, state, pending['type']),
             'intentions':intents(state),'endpoint':state['endpoint'],'stage':stage,'event':source,'effective_prompt':effective,
             'evidence_and_history':relevant,'assessment_so_far':state['assessments'],
             'valid_evidence_ids':[x['id'] for x in state['events'] if x['kind']=='evidence'],
@@ -527,11 +542,17 @@ def learning_payload(path,state):
         prompts.append({'dispatch':x['id'],'sha256':x['prompt_sha256'],'text':text})
     return {'type':'learning','review_skill':read_skill(path,'prompt-intelligence',state),'designer':read_skill(path,'prompt-designer',state),
             'audit':read_skill(path,'prompt-audit',state),'original_request':(Path(path)/'original-request-and-human-clarifications.md').read_text(encoding='utf-8'),
-            'pillars':read_pillars(path, state),
+            **pillar_review(path, state, 'learning'),
             'intentions':intents(state),'outcome':state['status'],'assessments':state['assessments'],
             'stage_skills':{n:read_skill(path,n,state) for n in STAGES},'history':state['events'],
             'effective_prompts':prompts,'previous_learning':state.get('previous_learning'),
             'instructions':'Propose at most one minimal revision to a stage skill actually used, or no change. Cite actual event IDs. Include causal uncertainty, alternative causes, and next comparable test. If previous_learning is present, assess its stated next test with actual evidence, distinguishing improved, regressed, inconclusive and not comparable. Return JSON only. Do not propose changing permissions or the human intent.'}
+
+
+def pillar_pass_reason(check):
+    if not isinstance(check, dict) or check.get('status') != 'pass':
+        raise ValueError('Proposal requires a passing pillar_check for the reviewed text.')
+    return clean_text(check.get('reason'), 'pillar_check.reason', 4000)
 
 
 def validate_learning(state,answer,payload):
@@ -560,7 +581,13 @@ def validate_learning(state,answer,payload):
     if choice=='propose':
         name=answer.get('skill')
         if name not in STAGES or not any(x['kind']=='dispatch' and x.get('stage')==name for x in state['events']): raise ValueError('Only an executed stage skill may be proposed for revision.')
-        before=payload['stage_skills'][name]; after=clean_text(answer.get('new_text'),'new_text',40000)+'\n'
+        before=payload['stage_skills'][name]
+        after=clean_text(answer.get('new_text'),'new_text',40000,strip=False)
+        if state.get('pillars_sha256') is None:
+            after=after.strip()+'\n'
+        else:
+            record['pillar_check'] = {'status': 'pass', 'reason': pillar_pass_reason(answer.get('pillar_check')),
+                                      'new_sha256': digest(after)}
         if before==after or not after.startswith('---\n') or len(after.split('---',2))<3 or not re.search(r'^name: '+re.escape(name)+r'\s*$',after.split('---',2)[1],re.M):
             raise ValueError('Proposal must preserve the skill identity and change its text.')
         excerpt=clean_text(answer.get('instruction_excerpt'),'instruction_excerpt',3000)
@@ -589,6 +616,12 @@ def adopt(path,state,skill_root):
     before=target.read_text(encoding='utf-8')
     if digest(before)!=record['base_sha256']: raise ValueError('Skill changed since the reviewed run. Refusing stale proposal.')
     if digest(record['after'])!=record['new_sha256']: raise ValueError('Proposal content changed.')
+    if state.get('pillars_sha256') is not None:
+        read_pillars(path, state)
+        check = record.get('pillar_check')
+        pillar_pass_reason(check)
+        if check.get('new_sha256') != record['new_sha256']:
+            raise ValueError('Proposal differs from the pillar-reviewed text.')
     atomic(target,record['after'])
     record['applied']=True;record['applied_at']=now();event(state,'learning-applied',skill=record['skill'],base_sha256=record['base_sha256'],new_sha256=record['new_sha256'])
     save(path,state); atomic(Path(path)/'learning.json',json.dumps(record,indent=2,ensure_ascii=False)+'\n')

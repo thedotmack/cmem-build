@@ -113,6 +113,28 @@ class ReviewContractTest(unittest.TestCase):
                 for phrase in phrases:
                     self.assertIn(phrase, rules)
 
+    def test_native_and_codex_reviewers_receive_the_same_pillar_instructions(self):
+        path, state = self.start_run()
+        runner.prepare(path, state)
+        runner.record_checkpoint(path, state, {'kind': 'finding', 'summary': 'Missing input.'})
+        live = runner.review_payload(path, state)
+        runner.apply_review(path, state, {'decision': 'observe', 'reason': 'Awaiting receipt.'})
+        runner.record_result(path, state, {'status': 'blocked', 'summary': 'Missing input.'})
+        stage = runner.review_payload(path, state)
+        runner.apply_review(path, state, {'decision': 'blocked', 'reason': 'Input required.'})
+        learning = runner.learning_payload(path, state)
+        for payload, words in ((live, ('steer', 'message')), (stage, ('revise', 'message', 'blocked')),
+                               (learning, ('full new_text', 'pillar_check', '"pass"', 'unchanged'))):
+            with self.subTest(kind=payload['type']):
+                instructions = payload['pillar_instructions']
+                self.assertIn('Check every proposed change', instructions)
+                self.assertIn('Cite each violated pillar in reason', instructions)
+                for word in words:
+                    self.assertIn(word, instructions)
+                rules, data = capture_prompt(payload)
+                self.assertIn(instructions, rules)
+                self.assertEqual(data['pillars'], (path / 'skills' / 'PILLARS.md').read_bytes().decode())
+
     def test_missing_stage_rejected_before_codex_when_deriving_statuses(self):
         for kind in ('live', 'stage'):
             payload = {'type': kind, 'valid_evidence_ids': ['E00001']}

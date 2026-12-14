@@ -10,7 +10,7 @@ One build skill, from idea to verified human intent. A standalone, versioned sui
 
 **Idea → Intent → Research → Make Plan → Do → Babysit → Release → Childhood**
 
-Prompt Intelligence runs alongside the build: inspect material events in fresh contexts, steer when useful, independently evaluate each intention at handoffs, and record one evidence-backed skill revision proposal after completion. Prompt Designer and Prompt Audit are used within that learning pass, not as recursive mandatory subprocesses.
+Prompt Intelligence inspects material events in fresh contexts, steers when useful and independently evaluates each intention at handoffs. After completion it proposes a skill revision only when the evidence justifies one. Prompt Designer and Prompt Audit are used within that learning pass, not as recursive mandatory subprocesses.
 
 ## Start here
 

@@ -28,7 +28,8 @@ ASSESS=obj(intent_id=S,status=enum('unverified','planned','partial','verified','
 RESULT=obj(status=enum('complete','continue','blocked'),summary=S,evidence=arr(EVIDENCE),artifact={'type':['string','null']})
 LIVE=obj(decision=enum('observe','steer'),reason=S,message=S,assessments=arr(ASSESS))
 STAGE=obj(decision=enum('accept','revise','blocked'),reason=S,message=S,assessments=arr(ASSESS))
-LEARN=obj(decision=enum('unchanged','propose'),reason=S,evidence_ids=arr(S),alternative=S,next_test=S,skill=S,new_text=S,pattern=S,hypothesis=S,instruction_excerpt=S,prior_assessment=obj(status=enum('improved','regressed','inconclusive','not-comparable'),reason=S,evidence_ids=arr(S)))
+LEARN=obj(decision=enum('unchanged','propose'),reason=S,evidence_ids=arr(S),alternative=S,next_test=S,skill=S,new_text=S,pattern=S,hypothesis=S,instruction_excerpt=S,prior_assessment=obj(status=enum('improved','regressed','inconclusive','not-comparable'),reason=S,evidence_ids=arr(S)),
+          pillar_check={'anyOf': [obj(status=enum('pass'), reason=S), {'type': 'null'}]})
 
 def emit(value):
     print(json.dumps(value,ensure_ascii=False),flush=True)
@@ -39,7 +40,7 @@ def reviewer_prompt(data):
     data = dict(data)
     if learning:
         rules = ('Cite at least one relevant event ID from history in the learning decision. '
-                 'For unchanged learning, skill and new_text may be empty. '
+                 'For unchanged learning, skill and new_text may be empty. Set pillar_check to null for unchanged or when the run has no pillars. '
                  'If there is no previous_learning, prior_assessment may say not-comparable with no evidence.')
     else:
         if 'valid_evidence_ids' not in data:
@@ -53,7 +54,9 @@ def reviewer_prompt(data):
                  'Choose assessment statuses from allowed_statuses. Every status except unverified needs evidence. '
                  'Verified requires actual execution proof and is unavailable during research and make-plan. '
                  'For a no-correction decision, message may be empty.')
-    if data.get('pillars'):
+    if 'pillar_instructions' in data:
+        rules += ' ' + data.pop('pillar_instructions')
+    elif data.get('pillars'):  # Older runners supplied the snapshot alone.
         rules += ' Check the proposed change against the supplied pillars. Name each violated pillar in reason. '
         rules += {
             'stage': 'Return revise or blocked for a pillar violation.',
