@@ -10,6 +10,8 @@ The runtime is Python 3.10+ with no third-party packages. Use absolute paths to 
 
 Use an existing authenticated Codex CLI, with its configured model. No model credentials or API charges are provisioned by this package. The adapter starts a fresh `codex exec` context for each stage attempt and each independent review. Research, planning and reviews use read-only sandbox mode, implementation uses workspace-write. Network or deployment restrictions may block the build; never bypass them. Planning/research results are stored as receipts by the orchestrator. To prepare a plan file in a project when using read-only planning, the host can attach the plan receipt to Work State or materialize it separately. Configure a trusted host adapter for tasks that need other capabilities.
 
+Set `CMEM_CODEX_MODEL` to use one model for the whole build. A nonempty `CMEM_CODEX_AGENT_MODEL` takes precedence for stage agents, and a nonempty `CMEM_CODEX_REVIEWER_MODEL` takes precedence for live, stage and learning reviews. Set `CMEM_CODEX_REASONING_EFFORT` independently for both roles. With no applicable override, Codex uses its configured value.
+
 ```sh
 ROOT=/absolute/path/to/cmem-build
 RUNNER="$ROOT/skills/cmem-build/scripts/cmem_build.py"
@@ -38,7 +40,17 @@ The manually supplied review path trusts the host to have actually used an indep
 
 Commands are trusted operator configuration, never sourced from agent output. For each stage attempt the runner starts the agent process in the target project, sends one JSON line on stdin, and receives JSON lines on stdout. Use stderr for diagnostics.
 
-Start message: `type: start`, `run_id`, `stage`, `attempt`, `dispatch_id`, `cwd`, `prompt` (exact assembled instructions). The agent may emit `type: event`, `kind: checkpoint|artifact|finding|blocked|human-correction`, `summary`, optional `evidence` array. Each evidence item is `{ "kind": "test", "ref": "command or artifact reference", "description": "actual result" }`. The agent ends with one `type: result`, `status: complete|continue|blocked`, `summary`, `evidence`, and optional `steering_applied: true` only if all received steering was applied. Emit `continue` if more work remains. A cooperative adapter reads `type: steer`, `message` on stdin while active and reacts at safe boundaries. It must not wait indefinitely for a message; many events warrant no correction.
+Start message: `type: start`, `run_id`, `stage`, `attempt`, `dispatch_id`, `cwd`, `prompt` (exact assembled instructions). The agent may emit `type: event`, `kind: observation|checkpoint|artifact|finding|blocked|human-correction`, `summary`, optional `evidence` array. Each evidence item is `{ "kind": "test", "ref": "command or artifact reference", "description": "actual result" }`. The agent ends with one `type: result`, `status: complete|continue|blocked`, `summary`, `evidence`, and optional `steering_applied: true` only if all received steering was applied. Emit `continue` if more work remains. A cooperative adapter reads `type: steer`, `message` on stdin while active and reacts at safe boundaries. It must not wait indefinitely for a message; many events warrant no correction.
+
+The runner saves observations and their evidence without spending a live review. The Codex adapter applies these rules to direct commands and simple shell-wrapped commands.
+
+| Exit code | Command |
+| --- | --- |
+| 1 | `grep`, `rg`, `egrep`, `fgrep`, `diff`, `test`, `[` |
+| 2 | `ls` |
+| 127 | Any simple command. The adapter treats this exit code as a missing-helper signal. |
+
+Within each invocation, the adapter keeps the first Codex item reference for each distinct executable basename and exit code in this table. Other failed commands, including ambiguous compound commands, produce findings eligible for live review.
 
 The reviewer is a separate process per invocation: one JSON payload on stdin, one JSON object on stdout, then exit. Live response: `decision: observe|steer`, `reason`, `message` (required if steering), `assessments`. Stage response: `decision: accept|revise|blocked`, `reason`, `message` (required if revising), `assessments`. Each assessment has `intent_id`, `status: unverified|planned|partial|verified|contradicted`, `evidence_ids` (runner event IDs), and `reason`. `accept` requires a current assessment for every intent and a complete agent receipt. Only actual execution evidence can support `verified`; plan coverage is distinct. A reviewer must inspect whether the referenced evidence truly establishes the intent, not simply repeat the agent's assertion. The runner checks structural provenance, not semantic truth.
 

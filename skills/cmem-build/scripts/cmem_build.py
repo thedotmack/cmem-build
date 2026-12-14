@@ -245,7 +245,7 @@ def review_payload(path,state):
     source=find_event(state,pending['ref'])
     stage=pending['stage']
     carried_refs={r for a in state['assessments'].values() for r in a['evidence_ids']}
-    recent=[x for x in state['events'] if x['kind'] in ('evidence','checkpoint','checkpoint-unreviewed','stage-result','review','dispatch','intervention')][-30:]
+    recent=[x for x in state['events'] if x['kind'] in ('evidence','observation','checkpoint','checkpoint-unreviewed','stage-result','review','dispatch','intervention')][-30:]
     recent_refs={x['id'] for x in recent}
     relevant=[x for x in state['events'] if x['id'] in recent_refs|carried_refs]
     dispatch=next((x for x in reversed(state['events']) if x['kind']=='dispatch' and x['stage']==stage),None)
@@ -358,8 +358,15 @@ def run_agent(path,state,agent,reviewer,timeout,review_timeout,live_budget):
                 break
             if obj.get('type')!='event': raise ValueError('Unknown adapter event.')
             # Only semantic checkpoints cause a model call. Every material event is recorded.
-            signature=digest(json.dumps({k:obj.get(k) for k in ('kind','summary','evidence')},sort_keys=True))
+            if obj.get('kind')=='observation':
+                stage=current_stage(state)
+                summary=clean_text(obj.get('summary'),'summary')
+                refs=record_evidence(state,obj.get('evidence',[]),stage)
+                event(state,'observation',stage=stage,attempt=state['attempt'],summary=summary,evidence=refs)
+                save(path,state)
+                continue
             if obj.get('kind') not in REVIEW_KINDS: continue
+            signature=digest(json.dumps({k:obj.get(k) for k in ('kind','summary','evidence')},sort_keys=True))
             if signature in seen: continue
             seen.add(signature)
             if checked>=live_budget:
