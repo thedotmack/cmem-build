@@ -69,7 +69,13 @@ Live calls are bounded (default three per attempt) and deduplicate identical mat
 
 ## Claude-Mem underneath
 
-Claude-Mem is required. It is already running in the host, records observations on its own, supplies timelines to each stage and subagent, and carries context from one session to the next. CMEM Build does not write observations to Claude-Mem, mirror checkpoints into it, or keep its own memory, tracker or cross-session handoff. No service other than Claude-Mem is added. The runner's private receipts preserve precise prompts, provenance, reviews and learning as evidence for that run; they are not a cross-session memory.
+Claude-Mem is required. It is already running in the host, records observations on its own, supplies timelines to each stage and subagent, and carries session context from one session to the next. CMEM Build does not write observations to Claude-Mem, mirror checkpoints into it, or copy Claude-Mem's observations or session context into its own files. No service other than Claude-Mem is added.
+
+## Prompt Intelligence ledger
+
+CMEM Build owns and persists the Prompt Intelligence ledger, which Claude-Mem has no equivalent for. Within a run, the run's `state.json` holds it: intent versions, `review` and `intervention` events, per-intention `assessments`, `results`, `steering` and `learning`. Each stage prompt gives the agent the latest `prior_results` and `steering` from it as evidence for the same run. Across runs, the runner appends intentions, verdicts, interventions, learning proposals, adopted skill revisions and revision outcomes to `prompt-intelligence/ledger.jsonl` under `CMEM_BUILD_HOME`. The learning review receives `ledger_history`: earlier proposals, revisions and outcomes from other runs for each executed stage skill.
+
+The ledger is the separate [`prompt_intelligence` package](../prompt_intelligence/README.md), which ships with its reviewer skill. The runner uses only its public interface. Keep the package directory beside `skills/` when you copy or vendor the plugin. The ledger is private like the receipts; do not commit it.
 
 ## Learning and skill releases
 

@@ -337,6 +337,7 @@ class RuntimeTest(unittest.TestCase):
         record = b.record_learning(self.path, state, answer)
         skills = shutil.copytree(b.SKILLS, self.root / 'plugin' / 'skills')
         shutil.copy(b.SKILLS.parent / 'PILLARS.md', skills.parent)
+        shutil.copytree(b.SKILLS.parent / 'prompt_intelligence', skills.parent / 'prompt_intelligence')
         b.adopt(self.path, state, skills)
         self.assertEqual(record['pillar_check']['new_sha256'], b.digest(revised))
         self.assertEqual((skills / 'research' / 'SKILL.md').read_bytes(), revised.encode())
@@ -521,6 +522,9 @@ class RuntimeTest(unittest.TestCase):
             project_version = tomllib.loads(pyproject)['project']['version']
         self.assertEqual(project_version, m['version'])
         for name in ['cmem-build','idea','intent',*b.STAGES,'prompt-intelligence','prompt-designer','prompt-audit']:
-            self.assertIn('\nname: '+name+'\n',(ROOT/'skills'/name/'SKILL.md').read_text())
+            self.assertIn('\nname: '+name+'\n',b.skill_source(name).read_text())
+        self.assertFalse((ROOT/'skills'/'prompt-intelligence').exists())
+        self.assertEqual(b.skill_source('prompt-intelligence'),ROOT/'prompt_intelligence/skills/prompt-intelligence/SKILL.md')
+        self.assertIn('./prompt_intelligence/skills/',m['skills'])
 
 if __name__=='__main__':unittest.main()

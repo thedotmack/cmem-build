@@ -18,8 +18,9 @@ Prompt Intelligence inspects material events in fresh contexts, steers when usef
 - [Bootstrap outline and original Intent Spec](docs/BOOTSTRAP.md)
 - [Runtime and adapter guide](docs/RUNTIME.md)
 - [Upstream provenance](docs/PROVENANCE.md)
+- [Prompt Intelligence ledger](prompt_intelligence/README.md)
 
-Load this checkout as a standalone Claude Code plugin, e.g. `claude --plugin-dir /absolute/path/to/cmem-build`, then invoke `/cmem-build:cmem-build` with your objective. The stage skills can also be used individually. Use Python 3.10+ for the bundled runner. The included Codex adapter uses an existing authenticated CLI; native host subagents can use checkpoint mode. Claude-Mem is the required engine and runs in the host; CMEM Build adds no other service, needs no new model subscription, and changes no Claude-Mem schema.
+Load this checkout as a standalone Claude Code plugin, e.g. `claude --plugin-dir /absolute/path/to/cmem-build`, then invoke `/cmem-build:cmem-build` with your objective. The stage skills can also be used individually. Use Python 3.10+ for the bundled runner. The included Codex adapter uses an existing authenticated CLI; native host subagents can use checkpoint mode. Claude-Mem is the required engine and runs in the host. It keeps observations and session context; CMEM Build doesn't duplicate them. CMEM Build owns and persists the Prompt Intelligence ledger of intentions, review verdicts, interventions, learning proposals and skill revisions with their outcomes. It adds no other service, needs no new model subscription, and changes no Claude-Mem schema.
 
 ## Test
 

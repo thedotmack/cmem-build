@@ -3,7 +3,7 @@
 This is intentionally not a recursive /make-plan exercise.
 
 - Preserve the existing build methodology, extracting collaborative Idea, Intent Spec and technical Research. Keep each stage independently usable.
-- Create a small orchestrator that carries the original human intent and authorized endpoint across fresh agents. Run with Claude-Mem as the required engine underneath; do not change its implementation.
+- Create a small orchestrator that carries the original human intent and authorized endpoint across fresh agents. Run with Claude-Mem as the required engine underneath; do not change its implementation or duplicate its observations and session context. CMEM Build owns and persists the Prompt Intelligence ledger.
 - Capture effective prompts and evidence; observe meaningful execution events, send narrowly scoped steering to capable hosts, and independently evaluate intent at checkpoints.
 - Learn once from a finished or blocked run; record hypotheses, evidence, exact proposed diffs, and next-run tests. Adopt stage-skill changes explicitly and preserve history.
 - Exercise routing, persistence, evidence gates, drift correction, and learning using a deterministic fixture adapter. Provide a real host adapter without embedding API keys or requiring a new inference subscription.
