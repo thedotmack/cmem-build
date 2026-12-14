@@ -1,6 +1,6 @@
 {
   "name": "cmem-build",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "Intent-driven, self-improving engineering workflow",
   "author": {
     "name": "Claude-Mem"
