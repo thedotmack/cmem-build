@@ -65,6 +65,8 @@ class LedgerTest(unittest.TestCase):
             ('learning_proposal', {'source': 'h', 'run_id': 'r', 'decision': 'unchanged', 'reason': 'x', 'evidence_ids': ['E1'],
                                    'pattern': 'p', 'hypothesis': ' ', 'next_test': 't'}, 'hypothesis must be nonempty text'),
             ('skill_revision', {'source': 'h', 'run_id': 'r', 'skill': 'do', 'base_sha256': 1, 'new_sha256': 'b'}, 'base_sha256 must be'),
+            ('learning_proposal', {'source': 'h', 'run_id': 'r', 'decision': 'propose', 'reason': 'x', 'evidence_ids': ['E1'], 'pattern': 'p',
+                                   'hypothesis': 'h', 'next_test': 't', 'skill': 'do', 'base_sha256': True, 'new_sha256': ['b']}, 'base_sha256 must be'),
             ('intention', {'source': 'h', 'run_id': 'r', 'intent_id': 'I01', 'text': 't', 'intent_version': 1, 'id': 'x'}, 'set by the ledger'),
         ]
         for record_type, fields, message in cases:
@@ -126,6 +128,36 @@ class LedgerTest(unittest.TestCase):
         self.assertFalse(done.wait(0.3))
         pi.ledger.fcntl.flock(fd, pi.ledger.fcntl.LOCK_UN); os.close(fd)
         self.assertTrue(done.wait(5))
+
+    def test_retry_syncs_before_acknowledging(self):
+        fields = {'source': 'h', 'run_id': 'r1', 'intent_id': 'I01', 'text': 'Ship it.', 'intent_version': 1}
+        real_fsync = os.fsync
+        failures = [OSError('sync failed'), OSError('sync failed again')]
+        def flaky(fd):
+            if failures:
+                raise failures.pop(0)
+            return real_fsync(fd)
+        with patch.object(pi.ledger.os, 'fsync', side_effect=flaky) as fsync:
+            for _ in range(2):
+                with self.assertRaisesRegex(OSError, 'sync failed'):
+                    pi.record(self.ledger, 'intention', record_id='queued-1', **fields)
+            row = pi.record(self.ledger, 'intention', record_id='queued-1', **fields)
+            self.assertEqual(fsync.call_count, 3)
+        self.assertEqual([r['id'] for r in pi.query(self.ledger)], [row['id']])
+
+    def test_windows_lock_is_taken_and_released(self):
+        calls = []
+        class FakeMsvcrt:
+            LK_NBLCK, LK_UNLCK = 'lock', 'unlock'
+            @staticmethod
+            def locking(fd, mode, size):
+                calls.append(mode)
+        with patch.object(pi.ledger, 'fcntl', None), patch.object(pi.ledger, 'msvcrt', FakeMsvcrt):
+            pi.record(self.ledger, 'intention', source='h', run_id='r1', intent_id='I01', text='Ship it.', intent_version=1)
+            self.assertEqual(len(pi.query(self.ledger)), 1)
+        self.assertEqual(calls, ['lock', 'unlock', 'lock', 'unlock'])
+        # The lock is an OS byte-range lock on an ordinary file, so a dead process leaves nothing to clean up.
+        self.assertTrue(Path(str(self.ledger) + '.lock').exists())
 
     def test_short_writes_complete_the_line(self):
         real_write = os.write
@@ -321,6 +353,59 @@ class RunnerLedgerTest(unittest.TestCase):
                 rows = [r for r in pi.query(runner.ledger_path(path), type='intervention', run_id=state['run_id'])
                         if r['intervention_event'] == iv]
                 self.assertEqual([r['delivery'] for r in rows], ['recorded', expected])
+
+    def test_native_finish_acknowledges_corrections_one_by_one(self):
+        path, state = self.start()
+        runner.prepare(path, state)
+        ids = []
+        for summary in ('First drift.', 'Second drift.'):
+            runner.record_checkpoint(path, state, {'kind': 'finding', 'summary': summary,
+                                                   'evidence': [{'kind': 'observation', 'ref': summary, 'description': summary}]})
+            runner.apply_review(path, state, {'decision': 'steer', 'reason': summary, 'message': 'Fix: ' + summary, 'assessments': []})
+            ids.append(state['steering'][-1]['id'])
+        receipt = self.root / 'finish.json'
+        receipt.write_text(json.dumps({'status': 'complete', 'summary': 'done', 'steering_applied': [ids[0]],
+                                       'evidence': [{'kind': 'document', 'ref': 'r', 'description': 'd'}]}))
+        p = subprocess.run([sys.executable, str(SCRIPT), 'finish', str(path), '--input', str(receipt)], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        final = {r['intervention_event']: r['delivery'] for r in pi.query(runner.ledger_path(path), type='intervention')}
+        self.assertEqual(final, {ids[0]: 'applied', ids[1]: 'next-attempt'})
+        state = runner.load(path)
+        self.assertEqual(runner.find_event(state, state['pending']['ref'])['status'], 'continue')
+        with self.assertRaisesRegex(ValueError, 'steering_applied must be'):
+            runner.steering_dispositions(state, {'steering_applied': 'yes'})
+
+    def test_outcome_recorded_when_the_assessing_run_predates_revision_ids(self):
+        earlier = self.adopted_run(self.root / 'home')
+        later = runner.init(self.root / 'request.md', self.root / 'intent.md', self.root, 'research', self.root / 'home', earlier)
+        state = runner.load(later)
+        expected = state['previous_learning'].pop('revision_id')
+        runner.save(later, state)
+        self.finish_stage(later, state)
+        runner.record_learning(later, state, {
+            'decision': 'unchanged', 'reason': 'Fixture.', 'alternative': 'Unknown.', 'next_test': 'Repeat.',
+            'evidence_ids': [state['results'][0]['result']],
+            'prior_assessment': {'status': 'inconclusive', 'reason': 'One run.', 'evidence_ids': []}})
+        outcome = pi.query(runner.ledger_path(later), type='revision_outcome')
+        self.assertEqual([o['revision_id'] for o in outcome], [expected])
+
+    def test_terminal_learning_storage_failures_fail_the_run(self):
+        fixture = [sys.executable, str(ROOT / 'tests/fixture_adapter.py')]
+        real_review = runner.automated_review
+        def failing_append(path, state, reviewer, timeout, kind):
+            if kind == 'learning':
+                raise pi.LedgerError('append failed')
+            return real_review(path, state, reviewer, timeout, kind)
+        for target, effect, message in ((runner, {'automated_review': failing_append}, 'append failed'),
+                                        (runner.pi, {'skill_history': pi.LedgerError('history unreadable')}, 'history unreadable')):
+            with self.subTest(message=message):
+                path, _ = self.start()
+                name, value = next(iter(effect.items()))
+                patcher = patch.object(target, name, value) if callable(value) else patch.object(target, name, side_effect=value)
+                with patcher, self.assertRaisesRegex(pi.LedgerError, message):
+                    runner.main(['run', str(path), '--agent', json.dumps(fixture + ['agent']), '--reviewer', json.dumps(fixture + ['reviewer']),
+                                 '--timeout', '15', '--review-timeout', '15'])
+                self.assertFalse([e for e in runner.load(path)['events'] if e['kind'] == 'learning-unavailable'])
 
     def test_live_review_storage_failure_is_not_masked(self):
         path = runner.init(self.root / 'request.md', self.root / 'intent.md', self.root, 'do', self.root / 'home')
