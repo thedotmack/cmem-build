@@ -58,6 +58,13 @@ class LedgerTest(unittest.TestCase):
                                   'reason': 'x', 'evidence_ids': [3]}, 'evidence_ids must be a list of strings'),
             ('verdict', {'source': 'h', 'run_id': 'r', 'stage': 'do', 'review_type': 'stage', 'decision': 'accept',
                          'reason': 'x', 'assessments': []}, 'assessments must be an object'),
+            ('intention', {'source': 'h', 'run_id': 'r', 'intent_id': 'I01', 'text': ['x'], 'intent_version': 1}, 'text must be nonempty text'),
+            ('intention', {'source': 'h', 'run_id': 'r', 'intent_id': 'I01', 'text': 'x', 'intent_version': {}}, 'positive integer'),
+            ('verdict', {'source': 'h', 'run_id': 'r', 'stage': 'do', 'review_type': 'stage', 'decision': 'accept',
+                         'reason': 7, 'assessments': {}}, 'reason must be nonempty text'),
+            ('learning_proposal', {'source': 'h', 'run_id': 'r', 'decision': 'unchanged', 'reason': 'x', 'evidence_ids': ['E1'],
+                                   'pattern': 'p', 'hypothesis': ' ', 'next_test': 't'}, 'hypothesis must be nonempty text'),
+            ('skill_revision', {'source': 'h', 'run_id': 'r', 'skill': 'do', 'base_sha256': 1, 'new_sha256': 'b'}, 'base_sha256 must be'),
             ('intention', {'source': 'h', 'run_id': 'r', 'intent_id': 'I01', 'text': 't', 'intent_version': 1, 'id': 'x'}, 'set by the ledger'),
         ]
         for record_type, fields, message in cases:
@@ -93,6 +100,32 @@ class LedgerTest(unittest.TestCase):
         rows = pi.query(self.ledger)
         self.assertEqual(len(rows), 2)
         self.assertNotIn('torn', [r['id'] for r in rows])
+
+    def test_retry_returns_the_stored_row_for_any_id(self):
+        fields = {'source': 'h', 'run_id': 'r1', 'intent_id': 'I01', 'text': 'Ship it.', 'intent_version': 1}
+        for record_id in ('réessai', 'ascii-id'):
+            first = pi.record(self.ledger, 'intention', record_id=record_id, at='2026-12-14T00:00:00+00:00', **fields)
+            again = pi.record(self.ledger, 'intention', record_id=record_id, at='2026-12-14T09:00:00+00:00', **fields)
+            self.assertEqual(again, first)
+        self.assertEqual(len(pi.query(self.ledger)), 2)
+
+    def test_query_ignores_an_unfinished_last_line(self):
+        row = pi.record(self.ledger, 'intention', source='h', run_id='r1', intent_id='I01', text='Ship it.', intent_version=1)
+        with self.ledger.open('ab') as f:
+            f.write(b'{"schema": 1, "id": "half')
+        self.assertEqual(pi.query(self.ledger), [row])
+
+    @unittest.skipUnless(pi.ledger.fcntl, 'POSIX file locks')
+    def test_readers_wait_for_a_writer(self):
+        import threading
+        pi.record(self.ledger, 'intention', source='h', run_id='r1', intent_id='I01', text='Ship it.', intent_version=1)
+        fd = os.open(self.ledger, os.O_RDWR)
+        pi.ledger.fcntl.flock(fd, pi.ledger.fcntl.LOCK_EX)
+        done = threading.Event()
+        threading.Thread(target=lambda: (pi.query(self.ledger), done.set()), daemon=True).start()
+        self.assertFalse(done.wait(0.3))
+        pi.ledger.fcntl.flock(fd, pi.ledger.fcntl.LOCK_UN); os.close(fd)
+        self.assertTrue(done.wait(5))
 
     def test_short_writes_complete_the_line(self):
         real_write = os.write
@@ -217,6 +250,94 @@ class RunnerLedgerTest(unittest.TestCase):
         state['ledger_outbox'] = saved['ledger_outbox']
         runner.flush_ledger(path, state)
         self.assertEqual(len(pi.query(ledger, type='verdict')), 1)
+
+    def adopted_run(self, home):
+        path = runner.init(self.root / 'request.md', self.root / 'intent.md', self.root, 'research', home)
+        state = runner.load(path)
+        self.finish_stage(path, state)
+        skill = runner.read_skill(path, 'research', state)
+        runner.record_learning(path, state, {
+            'decision': 'propose', 'skill': 'research', 'new_text': skill + '\nCite the observed outcome.\n', 'reason': 'Fixture.',
+            'alternative': 'Unknown.', 'next_test': 'Compare outcomes.', 'instruction_excerpt': 'Use fresh agents',
+            'evidence_ids': [state['results'][0]['result']], 'pillar_check': {'status': 'pass', 'reason': 'Fixture.'}})
+        src = Path(self.tmp.name) / ('src-' + Path(home).name); (src / 'research').mkdir(parents=True)
+        (src / 'research' / 'SKILL.md').write_text(skill, encoding='utf-8', newline='')
+        runner.adopt(path, state, src)
+        return path
+
+    def assess_previous(self, earlier, home):
+        later = runner.init(self.root / 'request.md', self.root / 'intent.md', self.root, 'research', home, earlier)
+        state = runner.load(later)
+        self.finish_stage(later, state)
+        runner.record_learning(later, state, {
+            'decision': 'unchanged', 'reason': 'Fixture.', 'alternative': 'Unknown.', 'next_test': 'Repeat.',
+            'evidence_ids': [state['results'][0]['result']],
+            'prior_assessment': {'status': 'inconclusive', 'reason': 'One run.', 'evidence_ids': []}})
+        return later, runner.load(later)['previous_learning']['revision_id']
+
+    def test_outcome_joins_its_revision_across_homes_and_for_legacy_runs(self):
+        # A previous run under another CMEM_BUILD_HOME: its revision is copied under the same id.
+        earlier = self.adopted_run(self.root / 'home-a')
+        later, revision_id = self.assess_previous(earlier, self.root / 'home-b')
+        self.assertEqual(revision_id, runner.load(earlier)['learning']['revision_record_id'])
+        history = pi.skill_history(runner.ledger_path(later), 'research')
+        self.assertEqual([r['id'] for r in history['revisions']], [revision_id])
+        self.assertEqual([o['revision_id'] for o in history['outcomes']], [revision_id])
+        # A pre-ledger run: no revision_record_id and no ledger record, so the adoption is recorded from its learning.
+        legacy = self.adopted_run(self.root / 'home-c')
+        state = runner.load(legacy); del state['learning']['revision_record_id']; runner.save(legacy, state)
+        runner.ledger_path(legacy).unlink()
+        later, revision_id = self.assess_previous(legacy, self.root / 'home-c')
+        history = pi.skill_history(runner.ledger_path(later), 'research')
+        self.assertEqual(history['revisions'][0]['run_id'], state['run_id'])
+        self.assertEqual([o['revision_id'] for o in history['outcomes']], [revision_id])
+
+    def test_learning_history_keeps_other_hosts_revisions_with_their_outcomes(self):
+        path, state = self.start()
+        self.finish_stage(path, state)
+        ledger = runner.ledger_path(path)
+        mine = pi.record(ledger, 'skill_revision', source='cmem-build', run_id=state['run_id'], skill='research', base_sha256='a', new_sha256='b')
+        theirs = pi.record(ledger, 'skill_revision', source='other-host', run_id=state['run_id'], skill='research', base_sha256='c', new_sha256='d')
+        for revision in (mine, theirs):
+            pi.record(ledger, 'revision_outcome', source=revision['source'], run_id='later', revision_id=revision['id'], skill='research',
+                      status='improved', reason='Fixture.', evidence_ids=[])
+        history = runner.ledger_history(path, state)['research']
+        self.assertEqual([r['id'] for r in history['revisions']], [theirs['id']])
+        self.assertEqual([o['revision_id'] for o in history['outcomes']], [theirs['id']])
+
+    def test_native_finish_records_each_live_intervention_disposition(self):
+        for acknowledged, deferred, expected in ((True, False, 'applied'), (False, False, 'next-attempt'), (True, True, 'next-attempt')):
+            with self.subTest(acknowledged=acknowledged, deferred=deferred):
+                path, state = self.start()
+                runner.prepare(path, state)
+                runner.record_checkpoint(path, state, {'kind': 'finding', 'summary': 'Drift.',
+                                                       'evidence': [{'kind': 'observation', 'ref': 'x', 'description': 'Drift.'}]})
+                self.assertEqual(runner.apply_review(path, state, {'decision': 'steer', 'reason': 'Drift.', 'message': 'Cite it.',
+                                                                   'assessments': []}), 'Cite it.')
+                iv = state['steering'][-1]['id']
+                runner.record_result(path, state, {'status': 'complete', 'summary': 'done', 'steering_applied': acknowledged,
+                                                   'evidence': [{'kind': 'document', 'ref': 'r', 'description': 'd'}]},
+                                     {iv} if deferred else ())
+                rows = [r for r in pi.query(runner.ledger_path(path), type='intervention', run_id=state['run_id'])
+                        if r['intervention_event'] == iv]
+                self.assertEqual([r['delivery'] for r in rows], ['recorded', expected])
+
+    def test_live_review_storage_failure_is_not_masked(self):
+        path = runner.init(self.root / 'request.md', self.root / 'intent.md', self.root, 'do', self.root / 'home')
+        state = runner.load(path); state['stage_index'] = runner.STAGES.index('do'); runner.save(path, state)
+        fixture = [sys.executable, str(ROOT / 'tests/fixture_adapter.py')]
+        real = pi.record
+        def failing(ledger, record_type, **kwargs):
+            if record_type == 'verdict' and kwargs.get('review_type') == 'live':
+                raise pi.LedgerError('ledger unavailable')
+            return real(ledger, record_type, **kwargs)
+        with patch.object(runner.pi, 'record', side_effect=failing):
+            with self.assertRaisesRegex(pi.LedgerError, 'ledger unavailable'):
+                runner.run_agent(path, state, fixture + ['agent'], fixture + ['reviewer'], 30, 30, 3)
+        saved = runner.load(path)
+        self.assertEqual([(r['type'], r['fields'].get('review_type') or r['fields'].get('delivery')) for r in saved['ledger_outbox']],
+                         [('verdict', 'live'), ('intervention', 'recorded')])
+        self.assertFalse([e for e in saved['events'] if e['kind'] == 'live-review-unavailable'])
 
     def test_outcome_links_to_the_adopted_revision_record(self):
         earlier, state = self.start()

@@ -11,10 +11,12 @@ This module depends on the Python standard library only.
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import os
 from pathlib import Path
+import time
 import uuid
 
 try:  # POSIX advisory lock; other platforms append without it.
@@ -44,6 +46,15 @@ DECISIONS = {
 DELIVERIES = ('recorded', 'sent', 'deferred', 'next-attempt', 'applied')
 OUTCOMES = ('improved', 'regressed', 'inconclusive', 'not-comparable')
 MAX_TEXT = 400_000
+# Text fields each record type must carry as nonempty strings.
+TEXT_FIELDS = {
+    'intention': ('text',),
+    'verdict': ('review_type', 'reason'),
+    'intervention': ('message',),
+    'learning_proposal': ('reason', 'pattern', 'hypothesis', 'next_test'),
+    'skill_revision': ('base_sha256', 'new_sha256'),
+    'revision_outcome': ('reason',),
+}
 
 
 class LedgerError(ValueError):
@@ -90,10 +101,14 @@ def validate(record_type: str, fields: dict, *, record_id: str | None = None, at
     for key in ('source', 'run_id', 'skill', 'revision_id', 'intent_id', 'stage'):
         if key in fields and fields[key] is not None:
             _id(fields[key], key)
+    for key in TEXT_FIELDS[record_type]:
+        _text(fields[key], key)
+    if record_type == 'intention' and (isinstance(fields['intent_version'], bool)
+                                       or not isinstance(fields['intent_version'], int) or fields['intent_version'] < 1):
+        raise LedgerError('intent_version must be a positive integer.')
     if record_type in DECISIONS and fields['decision'] not in DECISIONS[record_type]:
         raise LedgerError(f'{record_type} decision must be one of: {", ".join(DECISIONS[record_type])}.')
     if record_type == 'intervention':
-        _text(fields['message'], 'message')
         if fields['delivery'] not in DELIVERIES:
             raise LedgerError(f'intervention delivery must be one of: {", ".join(DELIVERIES)}.')
     if record_type == 'revision_outcome' and fields['status'] not in OUTCOMES:
@@ -147,24 +162,51 @@ def _drop_torn_tail(fd):
     os.ftruncate(fd, keep)
 
 
-def _has_id(fd, record_id):
+def _stored(fd, record_id):
+    """Return the stored row with this id, comparing parsed ids."""
     os.lseek(fd, 0, os.SEEK_SET)
-    needle = json.dumps(record_id)
     with os.fdopen(os.dup(fd), 'r', encoding='utf-8') as f:
         for line in f:
-            if needle in line:
-                try:
-                    if json.loads(line).get('id') == record_id:
-                        return True
-                except ValueError:
-                    continue
-    return False
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and row.get('id') == record_id:
+                return row
+    return None
+
+
+@contextlib.contextmanager
+def _locked(path, fd, exclusive):
+    """Hold the ledger lock: flock where available, otherwise a sidecar lock file."""
+    if fcntl:
+        fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        return
+    lock = Path(str(path) + '.lock')  # pragma: no cover - non-POSIX hosts
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            lock_fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            break
+        except FileExistsError:
+            if time.monotonic() > deadline:
+                raise LedgerError(f'Timed out waiting for {lock}. Remove it if no writer is running.')
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        os.close(lock_fd)
+        lock.unlink(missing_ok=True)
 
 
 def record(ledger, record_type: str, *, record_id: str | None = None, at: str | None = None, **fields) -> dict:
     """Validate and append one complete line. Returns the stored record.
 
-    With record_id, a record already in the ledger under that id is not written again.
+    With record_id, a record already stored under that id is returned and not written again.
     """
     row = validate(record_type, fields, record_id=record_id, at=at)
     path = Path(ledger).expanduser()
@@ -172,19 +214,20 @@ def record(ledger, record_type: str, *, record_id: str | None = None, at: str | 
     line = (json.dumps(row, ensure_ascii=False, sort_keys=True) + '\n').encode('utf-8')
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        if fcntl:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        if os.name == 'posix' and os.fstat(fd).st_mode & 0o077:
-            try:
-                os.fchmod(fd, 0o600)
-            except OSError as err:
-                raise LedgerError(f'{path} is readable by others and its mode cannot be set to 0600: {err}') from err
-        _drop_torn_tail(fd)
-        if record_id is not None and _has_id(fd, record_id):
-            return row
-        os.lseek(fd, 0, os.SEEK_END)
-        _write_all(fd, line)
-        os.fsync(fd)
+        with _locked(path, fd, exclusive=True):
+            if os.name == 'posix' and os.fstat(fd).st_mode & 0o077:
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError as err:
+                    raise LedgerError(f'{path} is readable by others and its mode cannot be set to 0600: {err}') from err
+            _drop_torn_tail(fd)
+            if record_id is not None:
+                stored = _stored(fd, record_id)
+                if stored is not None:
+                    return stored
+            os.lseek(fd, 0, os.SEEK_END)
+            _write_all(fd, line)
+            os.fsync(fd)
     finally:
         os.close(fd)
     return row
@@ -192,28 +235,38 @@ def record(ledger, record_type: str, *, record_id: str | None = None, at: str | 
 
 def query(ledger, *, type: str | None = None, run_id: str | None = None,
           skill: str | None = None, limit: int | None = None) -> list[dict]:
-    """Return matching records, oldest first. limit keeps the newest N."""
+    """Return matching records, oldest first. limit keeps the newest N.
+
+    Reads under a shared lock and ignores a last line that has no newline yet.
+    """
     path = Path(ledger).expanduser()
     if type is not None and type not in RECORD_TYPES:
         raise LedgerError(f'Unknown record type {type!r}.')
     if not path.exists():
         return []
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        with _locked(path, fd, exclusive=False):
+            with os.fdopen(os.dup(fd), 'rb') as f:
+                data = f.read()
+    finally:
+        os.close(fd)
     rows = []
-    with path.open(encoding='utf-8') as f:
-        for number, line in enumerate(f, 1):
-            if not line.strip():
-                continue
-            try:
-                row = json.loads(line)
-            except ValueError as err:
-                raise LedgerError(f'{path}:{number} is not valid JSON: {err}') from err
-            if type is not None and row.get('type') != type:
-                continue
-            if run_id is not None and row.get('run_id') != run_id:
-                continue
-            if skill is not None and row.get('skill') != skill:
-                continue
-            rows.append(row)
+    lines = data.split(b'\n')
+    for number, raw in enumerate(lines[:-1], 1):  # the last piece is empty or a torn, unfinished line
+        if not raw.strip():
+            continue
+        try:
+            row = json.loads(raw.decode('utf-8'))
+        except ValueError as err:
+            raise LedgerError(f'{path}:{number} is not valid JSON: {err}') from err
+        if type is not None and row.get('type') != type:
+            continue
+        if run_id is not None and row.get('run_id') != run_id:
+            continue
+        if skill is not None and row.get('skill') != skill:
+            continue
+        rows.append(row)
     if limit is not None:
         rows = rows[-limit:] if limit > 0 else []
     return rows
