@@ -25,11 +25,21 @@ def enum(*values):return {'type':'string','enum':list(values)}
 
 EVIDENCE=obj(kind=S,ref=S,description=S)
 ASSESS=obj(intent_id=S,status=enum('unverified','planned','partial','verified','contradicted'),evidence_ids=arr(S),reason=S)
-RESULT=obj(status=enum('complete','continue','blocked'),summary=S,evidence=arr(EVIDENCE),artifact={'type':['string','null']})
+RESULT=obj(status=enum('complete','continue','blocked'),summary=S,evidence=arr(EVIDENCE),artifact={'type':['string','null']},steering_applied=arr(S))
 LIVE=obj(decision=enum('observe','steer'),reason=S,message=S,assessments=arr(ASSESS))
 STAGE=obj(decision=enum('accept','revise','blocked'),reason=S,message=S,assessments=arr(ASSESS))
 LEARN=obj(decision=enum('unchanged','propose'),reason=S,evidence_ids=arr(S),alternative=S,next_test=S,skill=S,new_text=S,pattern=S,hypothesis=S,instruction_excerpt=S,prior_assessment=obj(status=enum('improved','regressed','inconclusive','not-comparable'),reason=S,evidence_ids=arr(S)),
           pillar_check={'anyOf': [obj(status=enum('pass'), reason=S), {'type': 'null'}]})
+
+def prompt_steering_ids(prompt):
+    """IDs of the corrections the stage prompt carried, the only ones Codex can see."""
+    try:
+        context=prompt.split('\n# Current build context\n',1)[1]
+        data=json.JSONDecoder().raw_decode(context)[0]
+        return {s['id'] for s in data.get('steering',[]) if isinstance(s,dict) and isinstance(s.get('id'),str)}
+    except (IndexError,ValueError,TypeError,AttributeError):
+        return set()
+
 
 def emit(value):
     print(json.dumps(value,ensure_ascii=False),flush=True)
@@ -189,7 +199,11 @@ def main():
         stage=data['stage']
         # Release can require network/host permissions; never bypass the sandbox.
         result=execute(prompt,RESULT,readonly=stage in ('research','make-plan'),stream=True)
-        emit({'type':'result',**result,'steering_applied':False})
+        # Codex never receives a live correction, so it can acknowledge only corrections its prompt carried.
+        carried=prompt_steering_ids(prompt)
+        acks=result.pop('steering_applied',None)
+        applied=[i for i in acks if isinstance(i,str) and i in carried] if isinstance(acks,list) else []
+        emit({'type':'result',**result,'steering_applied':applied})
     elif mode=='reviewer':
         schema={'live':LIVE,'stage':STAGE,'learning':LEARN}[data['type']]
         emit(execute(reviewer_prompt(data),schema,readonly=True,role='reviewer'))
