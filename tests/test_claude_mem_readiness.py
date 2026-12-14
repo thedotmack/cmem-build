@@ -83,6 +83,10 @@ class ReadinessTest(unittest.TestCase):
         # The hook answered with a valid timeline row, but Claude-Mem never recorded the session.
         self.assert_not_started(self.run_build({'FAKE_CLAUDE_MEM_PROBE': 'unrecorded'}), 'recorded no session for the agent launch')
         self.assert_not_started(self.run_build({'CMEM_BUILD_CLAUDE_MEM_PROBE': ''}), 'needs a launch probe')
+        # A verified agent alone is not enough: the reviewer must be launched and recorded in its own session.
+        self.assert_not_started(self.run_build({'FAKE_CLAUDE_MEM_PROBE': 'agent-only'}), 'verified no reviewer launch')
+        self.assert_not_started(self.run_build({'FAKE_CLAUDE_MEM_PROBE': 'shared-session'}), 'same recorded Claude-Mem session')
+        self.assertFalse([e for e in runner.load(self.path)['events'] if e['kind'] == 'claude-mem-ready'])
 
     def test_failed_check_leaves_pending_review_and_learning_uncalled(self):
         self.start()

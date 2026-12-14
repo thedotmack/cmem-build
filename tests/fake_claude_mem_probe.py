@@ -1,6 +1,7 @@
 """A host launch probe for tests: 'launches' a stage agent and a reviewer and records them as Claude-Mem's hooks would.
 
-Modes (FAKE_CLAUDE_MEM_PROBE): ok, fail, no-context, unrecorded (a valid timeline answer but no recorded session), empty (new project).
+Modes (FAKE_CLAUDE_MEM_PROBE): ok, fail, no-context, unrecorded (a valid timeline answer but no recorded session), empty (new project),
+agent-only (no reviewer launch), shared-session (both launches recorded in one session).
 """
 import json
 import os
@@ -17,9 +18,10 @@ if mode == 'fail':
 project = 'proj' if mode != 'empty' else 'new-' + uuid.uuid4().hex[:6]
 db = sqlite3.connect(Path(os.environ['CLAUDE_MEM_DATA_DIR']) / 'claude-mem.db')
 launches = []
-for role, readonly in (('agent', False), ('reviewer', True)):
+shared = uuid.uuid4().hex
+for role, readonly in (('agent', False),) if mode == 'agent-only' else (('agent', False), ('reviewer', True)):
     token = 'cmem-build-probe-' + uuid.uuid4().hex[:12]
-    session = uuid.uuid4().hex
+    session = shared if mode == 'shared-session' else uuid.uuid4().hex
     if mode != 'unrecorded':
         with db:
             db.execute('INSERT INTO user_prompts (content_session_id, prompt_text) VALUES (?, ?)', (session, 'Probe ' + token))

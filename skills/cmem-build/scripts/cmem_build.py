@@ -360,7 +360,7 @@ def verify_launch(host, db, launch, wait):
         raise not_ready(host, f'the {role} launch quoted timeline row {row_id} from project {owner[0]}, not {session[1]}.',
                         'run the probe again from the project directory.')
     return {'role': role, 'sandbox': 'read-only' if launch.get('readonly') else 'workspace-write', 'project': session[1],
-            'timeline_row': row_id or None, 'tool_events': tool_events, 'observations': observations}
+            'timeline_row': row_id or None, 'tool_events': tool_events, 'observations': observations, 'session': session[2]}
 
 
 def check_claude_mem(host, cwd, probe=None):
@@ -385,6 +385,14 @@ def check_claude_mem(host, cwd, probe=None):
     args = [sys.executable, str(ADAPTER), 'probe'] if host == 'codex' else probe
     launches = [verify_launch(host, db, x, wait)
                 for x in launch_probe(host, cwd, int(os.environ.get('CMEM_BUILD_CLAUDE_MEM_PROBE_TIMEOUT') or 900), args)]
+    missing = [r for r in ('agent', 'reviewer') if r not in {x['role'] for x in launches}]
+    if missing:
+        raise not_ready(host, f'the launch probe verified no {" or ".join(missing)} launch; a stage agent and a reviewer must both be launched and recorded.',
+                        'make the probe launch both roles (see docs/RUNTIME.md, Claude-Mem readiness).')
+    sessions = [x.pop('session') for x in launches]
+    if len(set(sessions)) != len(sessions):
+        raise not_ready(host, 'two probe launches matched the same recorded Claude-Mem session.',
+                        'make the probe start a fresh session for each launch.')
     ready = {'host': host, 'worker_url': url, 'worker_version': version, 'launches': launches,
              'timeline': 'present' if all(x['timeline_row'] for x in launches) else 'empty-project'}
     if host == 'command':
