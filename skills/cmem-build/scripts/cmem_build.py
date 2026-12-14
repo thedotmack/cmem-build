@@ -258,6 +258,11 @@ def read_skill(path,name,state):
     return body
 
 
+def outstanding_steering(state):
+    """Corrections still to act on: the latest five that no attempt has applied."""
+    return [{k:v for k,v in s.items() if k!='applied'} for s in state['steering'] if not s.get('applied')][-5:]
+
+
 def make_prompt(path,state):
     stage=current_stage(state)
     if stage is None or state['status']!='active':
@@ -267,7 +272,7 @@ def make_prompt(path,state):
     data={'run_id':state['run_id'],'stage':stage,'authorized_endpoint':state['endpoint'],
           'original_human_request':(Path(path)/'original-request-and-human-clarifications.md').read_text(encoding='utf-8'),
           'intent_version':state['intent_versions'][-1]['version'],'intentions':intents(state),
-          'prior_results':prior_results, 'steering':state['steering'][-5:],
+          'prior_results':prior_results, 'steering':outstanding_steering(state),
           'working_directory':state['cwd']}
     deliverable = ''
     if stage in ('research', 'make-plan'):
@@ -347,9 +352,10 @@ def live_interventions(state):
 def steering_dispositions(state,obj,deferred=()):
     """Pair each live correction of this attempt with whether the agent applied it.
 
-    steering_applied is true when the agent applied every correction it received,
-    or a list of the intervention event IDs it applied. A deferred correction
-    never reached the agent, so it is not applied.
+    steering_applied is true when the agent applied every live correction of this
+    attempt, or a list of the intervention event IDs it applied. A host that held
+    back or skipped any correction must list the IDs it applied. A correction the
+    runner could not deliver (deferred) is never applied.
     """
     ack=obj.get('steering_applied')
     if ack is not None and ack is not True and ack is not False and not (isinstance(ack,list) and all(isinstance(x,str) for x in ack)):
@@ -389,9 +395,13 @@ def record_result(path,state,obj,deferred=()):
     ref=event(state,'stage-result',stage=stage,attempt=state['attempt'],status=status,summary=summary,evidence=refs,artifact=str(artifact.relative_to(path)),intent_version=state['intent_versions'][-1]['version'], **artifact_metadata)
     # Final disposition of each live correction: applied in this attempt only if it was
     # delivered and the agent acknowledged all steering; otherwise carried into the next attempt.
+    applied_ids=set()
     for iv,applied in steering_dispositions(state,obj,deferred):
         ledger(path,state,'intervention',stage=iv['stage'],message=iv['message'],intervention_event=iv['id'],
                delivery='applied' if applied else 'next-attempt')
+        if applied: applied_ids.add(iv['id'])
+    for s in state['steering']:
+        if s['id'] in applied_ids: s['applied']=True
     state['inflight']=None
     state['pending']={'type':'stage','ref':ref,'stage':stage}
     save(path,state)
@@ -642,7 +652,7 @@ def run_agent(path,state,agent,reviewer,timeout,review_timeout,live_budget):
             if correction:
                 corrections.append(correction)
                 try:
-                    proc.stdin.write(json.dumps({'type':'steer','message':correction})+'\n');proc.stdin.flush()
+                    proc.stdin.write(json.dumps({'type':'steer','message':correction,'intervention_id':state['steering'][-1]['id']})+'\n');proc.stdin.flush()
                     event(state,'steering-sent',stage=current_stage(state),message=correction);delivery='sent'
                 except (BrokenPipeError,OSError):
                     event(state,'steering-deferred',stage=current_stage(state),message=correction);delivery='deferred'
@@ -872,7 +882,9 @@ def main(argv=None):
         elif a.cmd=='checkpoint': out={'event':record_checkpoint(path,state,read_json(a.input))}
         elif a.cmd=='finish': out={'event':record_result(path,state,read_json(a.input))}
         elif a.cmd=='review-input': out=review_payload(path,state)
-        elif a.cmd=='review': out={'steering':apply_review(path,state,read_json(a.input)),'state':report(state)}
+        elif a.cmd=='review':
+            correction=apply_review(path,state,read_json(a.input))
+            out={'steering':correction,'intervention_id':state['steering'][-1]['id'] if correction else None,'state':report(state)}
         elif a.cmd=='revise-intent': revise_intent(path,state,a.intent,a.human_note);out=report(state)
         elif a.cmd=='recover':
             if not state.get('inflight') or state['pending']: raise ValueError('No interrupted dispatch available to recover, or pending review must be resolved first.')

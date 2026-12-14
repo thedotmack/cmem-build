@@ -131,7 +131,8 @@ def validate(record_type: str, fields: dict, *, record_id: str | None = None, at
     record = {'schema': SCHEMA, 'id': _id(record_id, 'record_id') if record_id is not None else uuid.uuid4().hex,
               'at': _text(at, 'at') if at is not None else _now(), 'type': record_type, **fields}
     try:
-        json.dumps(record, ensure_ascii=False)
+        # Exactly what record() appends: strict JSON (no NaN or Infinity) encoded as UTF-8.
+        json.dumps(record, ensure_ascii=False, allow_nan=False, sort_keys=True).encode('utf-8')
     except (TypeError, ValueError) as err:
         raise LedgerError(f'Record is not JSON-serializable: {err}') from err
     return record
@@ -227,7 +228,7 @@ def record(ledger, record_type: str, *, record_id: str | None = None, at: str | 
     row = validate(record_type, fields, record_id=record_id, at=at)
     path = Path(ledger).expanduser()
     path.parent.mkdir(parents=True, exist_ok=True)
-    line = (json.dumps(row, ensure_ascii=False, sort_keys=True) + '\n').encode('utf-8')
+    line = (json.dumps(row, ensure_ascii=False, allow_nan=False, sort_keys=True) + '\n').encode('utf-8')
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         with _locked(path, fd, exclusive=True):
