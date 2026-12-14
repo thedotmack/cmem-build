@@ -404,8 +404,11 @@ def read_skill(path,name,state):
 
 
 def outstanding_steering(state):
-    """Corrections still to act on: the latest five that no attempt has applied."""
-    return [{k:v for k,v in s.items() if k!='applied'} for s in state['steering'] if not s.get('applied')][-5:]
+    """Corrections no attempt has applied: every one for the current stage, plus the latest five from other stages."""
+    stage=current_stage(state)
+    pending=[{k:v for k,v in s.items() if k!='applied'} for s in state['steering'] if not s.get('applied')]
+    keep={s['id'] for s in pending if s['stage']==stage}|{s['id'] for s in [s for s in pending if s['stage']!=stage][-5:]}
+    return [s for s in pending if s['id'] in keep]
 
 
 def make_prompt(path,state):
@@ -440,10 +443,11 @@ def prepare(path,state):
     stage=current_stage(state)
     state['attempt']+=1
     prompt=make_prompt(path,state)
+    delivered=[s['id'] for s in outstanding_steering(state)]
     attempt=state['attempt']
     p=Path(path)/'prompts'/f'{attempt:04d}-{stage}.md'
     atomic(p,prompt)
-    ref=event(state,'dispatch',stage=stage,attempt=attempt,prompt=str(p.relative_to(path)),prompt_sha256=digest(prompt),skill_sha256=state['skills'][stage],intent_version=state['intent_versions'][-1]['version'])
+    ref=event(state,'dispatch',stage=stage,attempt=attempt,prompt=str(p.relative_to(path)),prompt_sha256=digest(prompt),skill_sha256=state['skills'][stage],intent_version=state['intent_versions'][-1]['version'],steering=delivered)
     state['inflight']=ref
     save(path,state)
     return {'type':'start','run_id':state['run_id'],'stage':stage,'attempt':attempt,'dispatch_id':ref,'cwd':state['cwd'],'prompt':prompt}
@@ -495,24 +499,29 @@ def live_interventions(state):
 
 
 def steering_dispositions(state,obj,deferred=()):
-    """Pair each live correction of this attempt with whether the agent applied it.
+    """Pair each correction of this attempt with whether the agent applied it and whether it is live.
 
-    steering_applied is true when the agent applied every live correction of this
-    attempt, or a list of the intervention event IDs it applied. A host that held
-    back or skipped any correction must list the IDs it applied. A correction the
-    runner could not deliver (deferred) is never applied.
+    The attempt's corrections are the outstanding ones its prompt carried and the
+    live ones sent since its dispatch. steering_applied is true when the agent
+    applied every one of them, or a list of the intervention event IDs it applied.
+    A host that held back or skipped any correction must list the IDs it applied.
+    A live correction the runner could not deliver (deferred) is never applied.
     """
     ack=obj.get('steering_applied')
     if ack is not None and ack is not True and ack is not False and not (isinstance(ack,list) and all(isinstance(x,str) for x in ack)):
         raise ValueError('steering_applied must be true, false or a list of intervention event IDs.')
-    return [(iv,iv['id'] not in deferred and (ack is True or (isinstance(ack,list) and iv['id'] in ack)))
-            for iv in live_interventions(state)]
+    def acked(iv): return ack is True or (isinstance(ack,list) and iv['id'] in ack)
+    live=live_interventions(state)
+    live_ids={iv['id'] for iv in live}
+    carried=set((find_event(state,state.get('inflight')) or {}).get('steering',[]))
+    prompted=[s for s in state['steering'] if s['id'] in carried and s['id'] not in live_ids and not s.get('applied')]
+    return [(s,acked(s),False) for s in prompted]+[(iv,iv['id'] not in deferred and acked(iv),True) for iv in live]
 
 
 def record_result(path,state,obj,deferred=()):
     if state['pending'] or state['status']!='active' or not state.get('inflight'):
         raise ValueError('Result needs an active dispatch and no pending review.')
-    outstanding=[iv for iv,applied in steering_dispositions(state,obj,deferred) if not applied]
+    outstanding=[iv for iv,applied,live in steering_dispositions(state,obj,deferred) if live and not applied]
     if outstanding and obj.get('status')=='complete':
         # A correction the agent did not apply is carried into the next attempt of this stage.
         obj=dict(obj,status='continue')
@@ -540,10 +549,12 @@ def record_result(path,state,obj,deferred=()):
     ref=event(state,'stage-result',stage=stage,attempt=state['attempt'],status=status,summary=summary,evidence=refs,artifact=str(artifact.relative_to(path)),intent_version=state['intent_versions'][-1]['version'], **artifact_metadata)
     # Final disposition of each live correction: applied in this attempt only if it was
     # delivered and the agent acknowledged all steering; otherwise carried into the next attempt.
+    # A correction carried in the prompt is recorded only once applied; it stays outstanding otherwise.
     applied_ids=set()
-    for iv,applied in steering_dispositions(state,obj,deferred):
-        ledger(path,state,'intervention',stage=iv['stage'],message=iv['message'],intervention_event=iv['id'],
-               delivery='applied' if applied else 'next-attempt')
+    for iv,applied,live in steering_dispositions(state,obj,deferred):
+        if applied or live:
+            ledger(path,state,'intervention',stage=iv['stage'],message=iv['message'],intervention_event=iv['id'],
+                   delivery='applied' if applied else 'next-attempt')
         if applied: applied_ids.add(iv['id'])
     for s in state['steering']:
         if s['id'] in applied_ids: s['applied']=True
@@ -936,7 +947,10 @@ def adopt(path,state,skill_root):
     target=Path(skill_root).resolve()/record['skill']/'SKILL.md'
     if target.is_symlink() or target.parent.is_symlink(): raise ValueError('Refusing symlink target.')
     before = read_hashed_text(target, state)
-    if digest(before)!=record['base_sha256']: raise ValueError('Skill changed since the reviewed run. Refusing stale proposal.')
+    pending = record.get('adoption_pending')
+    # A previous apply wrote this exact revision to this target but failed before saving the run.
+    resumed = isinstance(pending, dict) and pending.get('target') == str(target) and digest(before) == record['new_sha256']
+    if not resumed and digest(before)!=record['base_sha256']: raise ValueError('Skill changed since the reviewed run. Refusing stale proposal.')
     if digest(record['after'])!=record['new_sha256']: raise ValueError('Proposal content changed.')
     if state.get('pillars_sha256') is not None:
         read_pillars(path, state)
@@ -944,7 +958,11 @@ def adopt(path,state,skill_root):
         pillar_pass_reason(check)
         if check.get('new_sha256') != record['new_sha256']:
             raise ValueError('Proposal differs from the pillar-reviewed text.')
-    atomic(target,record['after'])
+    if not resumed:
+        record['adoption_pending']={'target':str(target),'at':now()}
+        save(path,state)  # persisted before the source changes, so a failed save below can be retried
+        atomic(target,record['after'])
+    record.pop('adoption_pending',None)
     record['applied']=True;record['applied_at']=now();event(state,'learning-applied',skill=record['skill'],base_sha256=record['base_sha256'],new_sha256=record['new_sha256'])
     record['revision_record_id']=ledger(path,state,'skill_revision',skill=record['skill'],base_sha256=record['base_sha256'],
                                         new_sha256=record['new_sha256'],pattern=record['pattern'],next_test=record['next_test'])

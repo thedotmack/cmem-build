@@ -433,6 +433,87 @@ class RunnerLedgerTest(unittest.TestCase):
         self.assertEqual(context['steering'][0]['id'], ids[0])
         self.assertNotIn('applied', context['steering'][0])
 
+    def accept_or_revise(self, path, decision, message=None):
+        state = runner.load(path)
+        evidence = runner.find_event(state, state['pending']['ref'])['evidence']
+        payload = {'decision': decision, 'reason': 'Fixture review.',
+                   'assessments': [{'intent_id': i['id'], 'status': 'planned', 'evidence_ids': evidence, 'reason': 'fixture'}
+                                   for i in runner.intents(state)]}
+        if message: payload['message'] = message
+        return self.cli('review', str(path), payload=payload)
+
+    @staticmethod
+    def prompt_steering(prompt):
+        return json.loads(prompt.split('# Current build context\n', 1)[1].split('\n\nReturn a stage receipt', 1)[0])['steering']
+
+    def test_every_outstanding_correction_reaches_the_next_attempt(self):
+        path, _ = self.start()
+        self.cli('prepare', str(path))
+        ids = self.live_corrections(path, 5)
+        self.cli('finish', str(path), payload={'status': 'complete', 'summary': 'done', 'steering_applied': False,
+                                               'evidence': [{'kind': 'document', 'ref': 'r', 'description': 'd'}]})
+        revise = self.accept_or_revise(path, 'revise', 'Finish the outstanding corrections.')['intervention_id']
+        steering = self.prompt_steering(self.cli('prepare', str(path))['prompt'])
+        self.assertEqual([s['id'] for s in steering], ids + [revise])
+        delivered = runner.find_event(runner.load(path), runner.load(path)['inflight'])['steering']
+        self.assertEqual(delivered, ids + [revise])
+
+    def test_retry_acknowledges_corrections_its_prompt_carried(self):
+        path, _ = self.start('make-plan')
+        self.cli('prepare', str(path))
+        live = self.live_corrections(path, 2)
+        self.cli('finish', str(path), payload={'status': 'complete', 'summary': 'done', 'steering_applied': [live[1]],
+                                               'evidence': [{'kind': 'document', 'ref': 'r', 'description': 'd'}]})
+        revise = self.accept_or_revise(path, 'revise', 'Address the first drift.')['intervention_id']
+        self.assertEqual([s['id'] for s in self.prompt_steering(self.cli('prepare', str(path))['prompt'])], [live[0], revise])
+        self.cli('finish', str(path), payload={'status': 'complete', 'summary': 'done', 'steering_applied': [live[0], revise],
+                                               'evidence': [{'kind': 'document', 'ref': 'r', 'description': 'd'}]})
+        rows = [(r['intervention_event'], r['delivery']) for r in pi.query(runner.ledger_path(path), type='intervention')]
+        self.assertIn((live[0], 'applied'), rows)
+        self.assertIn((revise, 'applied'), rows)
+        self.assertEqual(sum(1 for r in rows if r[0] == live[0]), 3)  # recorded, next-attempt, applied
+        self.accept_or_revise(path, 'accept')
+        state = runner.load(path)
+        self.assertEqual(runner.current_stage(state), 'make-plan')
+        self.assertEqual(self.prompt_steering(self.cli('prepare', str(path))['prompt']), [])
+
+    def test_retry_after_a_failed_save_finishes_adoption_once(self):
+        for unrelated in (False, True):
+            with self.subTest(unrelated=unrelated):
+                root = self.root / ('unrelated' if unrelated else 'retry')
+                path, state = self.start()
+                self.finish_stage(path, state)
+                skill = runner.read_skill(path, 'research', state)
+                runner.record_learning(path, state, {
+                    'decision': 'propose', 'skill': 'research', 'new_text': skill + '\nCite the observed outcome.\n', 'reason': 'Fixture.',
+                    'alternative': 'Unknown.', 'next_test': 'Compare outcomes.', 'instruction_excerpt': 'Use fresh agents',
+                    'evidence_ids': [state['results'][0]['result']], 'pillar_check': {'status': 'pass', 'reason': 'Fixture.'}})
+                src = root / 'src'; (src / 'research').mkdir(parents=True)
+                target = src / 'research' / 'SKILL.md'
+                target.write_text(skill, encoding='utf-8', newline='')
+                real_save, calls = runner.save, []
+                def flaky(p, s):
+                    calls.append(1)
+                    if len(calls) == 2:
+                        raise OSError('disk full')
+                    return real_save(p, s)
+                with patch.object(runner, 'save', side_effect=flaky), self.assertRaisesRegex(OSError, 'disk full'):
+                    runner.adopt(path, runner.load(path), src)
+                self.assertEqual(target.read_text(encoding='utf-8'), skill + '\nCite the observed outcome.\n')
+                if unrelated:
+                    target.write_text('someone else changed this', encoding='utf-8')
+                    with self.assertRaisesRegex(ValueError, 'Refusing stale proposal'):
+                        runner.adopt(path, runner.load(path), src)
+                    continue
+                runner.adopt(path, runner.load(path), src)
+                learning = runner.load(path)['learning']
+                self.assertTrue(learning['applied'])
+                self.assertNotIn('adoption_pending', learning)
+                revisions = pi.query(runner.ledger_path(path), type='skill_revision', run_id=learning.get('run_id') or runner.load(path)['run_id'])
+                self.assertEqual([r['id'] for r in revisions], [learning['revision_record_id']])
+                with self.assertRaisesRegex(ValueError, 'No unapplied proposal'):
+                    runner.adopt(path, runner.load(path), src)
+
     def test_outcome_recorded_when_the_assessing_run_predates_revision_ids(self):
         earlier = self.adopted_run(self.root / 'home')
         later = runner.init(self.root / 'request.md', self.root / 'intent.md', self.root, 'research', self.root / 'home', earlier)
