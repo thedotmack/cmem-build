@@ -272,6 +272,23 @@ class RuntimeTest(unittest.TestCase):
                 'instruction_excerpt': 'Use fresh agents', 'evidence_ids': [state['results'][0]['result']],
                 'pillar_check': {'status': 'pass', 'reason': 'Fixture review.'}})
 
+    def test_line_ending_conversion_alone_is_not_a_revision(self):
+        state = self.start('research')
+        self.stage(state)
+        b.apply_review(self.path, state, self.review(state))
+        payload = b.learning_payload(self.path, state)
+        lf = payload['stage_skills']['research'].replace('\r\n', '\n')
+        crlf = lf.replace('\n', '\r\n')
+        for before, after in ((lf, crlf), (crlf, lf)):
+            with self.subTest(from_crlf=before == crlf):
+                payload['stage_skills']['research'] = before
+                answer = {'decision': 'propose', 'skill': 'research', 'new_text': after,
+                          'reason': 'Fixture review.', 'alternative': 'Unknown.', 'next_test': 'Compare outcomes.',
+                          'instruction_excerpt': 'Use fresh agents', 'evidence_ids': [state['results'][0]['result']],
+                          'pillar_check': {'status': 'pass', 'reason': 'Fixture review.'}}
+                with self.assertRaisesRegex(ValueError, 'change its text'):
+                    b.validate_learning(state, answer, payload)
+
     def test_previous_run_recognizes_adopted_crlf_revision(self):
         state = self.start('research')
         self.stage(state)

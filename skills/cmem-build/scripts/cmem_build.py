@@ -595,7 +595,9 @@ def validate_learning(state,answer,payload):
         else:
             record['pillar_check'] = {'status': 'pass', 'reason': pillar_pass_reason(answer.get('pillar_check')),
                                       'new_sha256': digest(after)}
-        if before.strip()==after.strip() or not after.startswith(('---\n', '---\r\n')) or len(after.split('---',2))<3 or not re.search(r'^name: '+re.escape(name)+r'\s*$',after.split('---',2)[1],re.M):
+        before_lf = re.sub(r'\r\n?', '\n', before)
+        after_lf = re.sub(r'\r\n?', '\n', after)
+        if before_lf.strip()==after_lf.strip() or not after.startswith(('---\n', '---\r\n')) or len(after.split('---',2))<3 or not re.search(r'^name: '+re.escape(name)+r'\s*$',after.split('---',2)[1],re.M):
             raise ValueError('Proposal must preserve the skill identity and change its text.')
         excerpt=clean_text(answer.get('instruction_excerpt'),'instruction_excerpt',3000)
         if excerpt not in before: raise ValueError('Instruction excerpt must occur in the original skill.')
