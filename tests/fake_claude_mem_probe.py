@@ -2,7 +2,8 @@
 
 Modes (FAKE_CLAUDE_MEM_PROBE): ok, fail, no-context, unrecorded (a valid timeline answer but no recorded session), empty (new project),
 agent-only (no reviewer launch), shared-session (launches recorded in one session),
-ignore-stages (a workspace-write agent and a reviewer whatever the stages). Otherwise it launches what the stages need.
+ignore-stages (a workspace-write agent and a reviewer whatever the stages),
+readonly-string / readonly-missing (the first launch's readonly is "false" / absent). Otherwise it launches what the stages need.
 """
 import json
 import os
@@ -37,4 +38,8 @@ for role, readonly in roles:
     answer = {'context': 'no' if mode == 'no-context' else 'yes', 'project': project, 'first_row_id': '' if mode == 'empty' else '#S1'}
     launches.append({'role': role, 'readonly': readonly, 'token': token, 'answer': answer})
 db.close()
+if mode == 'readonly-string':
+    launches[0]['readonly'] = 'false'
+elif mode == 'readonly-missing':
+    del launches[0]['readonly']
 print(json.dumps({'type': 'claude-mem-probe', 'launches': launches}))

@@ -89,6 +89,9 @@ class ReadinessTest(unittest.TestCase):
         # A Research run needs a verified read-only agent; the read-only reviewer does not stand in for it.
         self.assert_not_started(self.run_build({'FAKE_CLAUDE_MEM_PROBE': 'ignore-stages'}), 'verified no read-only agent launch')
         self.assert_not_started(self.run_build({'FAKE_CLAUDE_MEM_PROBE': 'shared-session'}), 'same recorded Claude-Mem session')
+        # The sandbox must be stated as a JSON boolean, never inferred.
+        self.assert_not_started(self.run_build({'FAKE_CLAUDE_MEM_PROBE': 'readonly-string'}), 'readonly (true or false)')
+        self.assert_not_started(self.run_build({'FAKE_CLAUDE_MEM_PROBE': 'readonly-missing'}), 'readonly (true or false)')
         self.assertFalse([e for e in runner.load(self.path)['events'] if e['kind'] == 'claude-mem-ready'])
 
     def test_failed_check_leaves_pending_review_and_learning_uncalled(self):

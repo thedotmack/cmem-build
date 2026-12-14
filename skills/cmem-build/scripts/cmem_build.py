@@ -307,8 +307,8 @@ def launch_probe(host, cwd, timeout, args, stages):
         launches = json.loads(p.stdout.strip().splitlines()[-1])['launches'] if p.returncode == 0 else None
         if launches is not None and (not isinstance(launches, list) or not launches or not all(
                 isinstance(x, dict) and isinstance(x.get('role'), str) and isinstance(x.get('token'), str) and x['token']
-                and isinstance(x.get('answer'), dict) for x in launches)):
-            raise ValueError('launches must be a nonempty list of {role, token, answer}')
+                and isinstance(x.get('readonly'), bool) and isinstance(x.get('answer'), dict) for x in launches)):
+            raise ValueError('launches must be a nonempty list of {role, readonly (true or false), token, answer}')
     except (OSError, subprocess.TimeoutExpired, ValueError, IndexError, KeyError, TypeError) as err:
         raise not_ready(host, f'the launch probe `{shlex.join(args)}` failed ({err}).', 'check the host login and run the probe again.') from err
     if launches is None:
