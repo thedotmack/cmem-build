@@ -221,8 +221,28 @@ class ReadinessTest(unittest.TestCase):
         self.assertNotIn('not the bundled Codex adapter', result.stderr)
         self.assertIn('npx claude-mem install --ide codex-cli', result.stderr)
         self.assertTrue(runner.bundled_adapter([sys.executable, adapter, 'agent'], 'agent'))
+        # The same interpreter passes under any name (such as python.exe); a different executable named python3 does not.
+        same = self.root / 'python.exe'; same.symlink_to(sys.executable)
+        other = self.root / 'python3'; other.write_text('#!/bin/sh\nexit 0\n'); other.chmod(0o755)
+        self.assertTrue(runner.bundled_adapter([str(same), adapter, 'agent'], 'agent'))
+        self.assertFalse(runner.bundled_adapter([str(other), adapter, 'agent'], 'agent'))
+        self.assertFalse(runner.bundled_adapter(['/another/profile/bin/python3', adapter, 'agent'], 'agent'))
         self.assertFalse(runner.bundled_adapter([sys.executable, adapter, 'agent', '--x'], 'agent'))
         self.assertFalse(runner.bundled_adapter([sys.executable, adapter, 'agent'], 'reviewer'))
+
+    def test_a_finished_reviewed_run_needs_no_probe(self):
+        self.start()
+        script = self.root / 'reviews.json'; script.write_text(json.dumps([None, None, None]))
+        def finish(env=None):
+            return self.cli('run', str(self.path), '--agent', json.dumps([sys.executable, str(FIXTURE), 'agent']),
+                            '--reviewer', json.dumps([sys.executable, str(FIXTURE), 'scripted-reviewer', str(script)]),
+                            '--timeout', '15', '--review-timeout', '15', env=env)
+        self.assertEqual(finish().returncode, 0)
+        self.assertIsNotNone(runner.load(self.path)['learning'])
+        before = len([e for e in runner.load(self.path)['events'] if e['kind'] == 'claude-mem-ready'])
+        result = finish({'FAKE_CLAUDE_MEM_PROBE': 'fail'})  # a probe would fail if it ran
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len([e for e in runner.load(self.path)['events'] if e['kind'] == 'claude-mem-ready']), before)
 
     def test_native_prepare_is_not_vouched_for_by_the_codex_probe(self):
         self.start()

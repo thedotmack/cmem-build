@@ -408,9 +408,12 @@ def check_claude_mem(host, cwd, probe=None, stages=None):
 
 
 def bundled_adapter(cmd, mode):
-    """True when cmd is exactly python + the bundled Codex adapter + mode, with nothing that could change its Codex profile."""
-    return (isinstance(cmd, list) and len(cmd) == 3 and re.fullmatch(r'python[\d.]*', Path(cmd[0]).name) is not None
-            and Path(cmd[1]).is_absolute() and Path(cmd[1]).resolve() == ADAPTER and cmd[2] == mode)
+    """True when cmd is exactly this interpreter + the bundled Codex adapter + mode, with nothing that could change its Codex profile."""
+    if not (isinstance(cmd, list) and len(cmd) == 3 and cmd[2] == mode and Path(cmd[1]).is_absolute() and Path(cmd[1]).resolve() == ADAPTER):
+        return False
+    # The probe runs the adapter with this interpreter, so the dispatched one must be the same executable.
+    interpreter = cmd[0] if os.sep in cmd[0] else shutil.which(cmd[0])
+    return bool(interpreter) and os.path.realpath(interpreter) == os.path.realpath(sys.executable)
 
 
 def require_claude_mem(path, state, host, probe, reviewer_only=False, commands=(), native=False):
@@ -1220,7 +1223,9 @@ def main(argv=None):
             if not reviewer: raise ValueError('Run requires an independent reviewer.')
             if min(a.max_attempts,a.timeout,a.review_timeout)<=0 or a.live_budget<0: raise ValueError('Invalid run limits.')
             # Before any agent or reviewer starts, including a pending review or the learning review.
-            require_claude_mem(path,state,a.claude_mem_host,command(a.claude_mem_probe),commands=[(agent,'agent'),(reviewer,'reviewer')])
+            learning_due=state['status']=='endpoint-reached' and state['learning'] is None and any(x['kind']=='stage-result' for x in state['events'])
+            if state['status']=='active' or state['pending'] or learning_due:  # a finished, reviewed run starts nothing, so it needs no probe
+                require_claude_mem(path,state,a.claude_mem_host,command(a.claude_mem_probe),commands=[(agent,'agent'),(reviewer,'reviewer')])
             if state['pending']:
                 if state['pending']['type']=='stage': automated_review(path,state,reviewer,a.review_timeout,'stage')
                 else: apply_review(path,state,invoke(reviewer,review_payload(path,state),state['cwd'],a.review_timeout))
