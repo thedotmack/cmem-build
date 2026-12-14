@@ -10,6 +10,8 @@ The runtime is Python 3.10+ with no third-party packages. Use absolute paths to 
 
 Use an existing authenticated Codex CLI, with its configured model. No model credentials or API charges are provisioned by this package. The adapter starts a fresh `codex exec` context for each stage attempt and each independent review. Research, planning and reviews use read-only sandbox mode, implementation uses workspace-write. Network or deployment restrictions may block the build; never bypass them. Planning/research results are stored as receipts by the orchestrator. To prepare a plan file in a project when using read-only planning, the host can attach the plan receipt to Work State or materialize it separately. Configure a trusted host adapter for tasks that need other capabilities.
 
+Set `CMEM_CODEX_MODEL` to use one model for the whole build. A nonempty `CMEM_CODEX_AGENT_MODEL` takes precedence for stage agents, and a nonempty `CMEM_CODEX_REVIEWER_MODEL` takes precedence for live, stage and learning reviews. Set `CMEM_CODEX_REASONING_EFFORT` independently for both roles. With no applicable override, Codex uses its configured value.
+
 ```sh
 ROOT=/absolute/path/to/cmem-build
 RUNNER="$ROOT/skills/cmem-build/scripts/cmem_build.py"
@@ -40,11 +42,22 @@ The manually supplied review path trusts the host to have actually used an indep
 
 Commands are trusted operator configuration, never sourced from agent output. For each stage attempt the runner starts the agent process in the target project, sends one JSON line on stdin, and receives JSON lines on stdout. Use stderr for diagnostics.
 
-Start message: `type: start`, `run_id`, `stage`, `attempt`, `dispatch_id`, `cwd`, `prompt` (exact assembled instructions). The agent may emit `type: event`, `kind: checkpoint|artifact|finding|blocked|human-correction`, `summary`, optional `evidence` array. Each evidence item is `{ "kind": "test", "ref": "command or artifact reference", "description": "actual result" }`. The agent ends with one `type: result`, `status: complete|continue|blocked`, `summary`, `evidence`, and optional `steering_applied: true` only if all received steering was applied. Emit `continue` if more work remains. A cooperative adapter reads `type: steer`, `message` on stdin while active and reacts at safe boundaries. It must not wait indefinitely for a message; many events warrant no correction.
+Start message: `type: start`, `run_id`, `stage`, `attempt`, `dispatch_id`, `cwd`, `prompt` (exact assembled instructions). The agent may emit `type: event`, `kind: observation|checkpoint|artifact|finding|blocked|human-correction`, `summary`, optional `evidence` array. Each evidence item is `{ "kind": "test", "ref": "command or artifact reference", "description": "actual result" }`. The agent ends with one `type: result`, `status: complete|continue|blocked`, `summary`, `evidence`, and optional `steering_applied: true` only if all received steering was applied. Emit `continue` if more work remains. A cooperative adapter reads `type: steer`, `message` on stdin while active and reacts at safe boundaries. It must not wait indefinitely for a message; many events warrant no correction.
+
+The Codex adapter skips leading `VAR=value` assignments in shell text and recursively unwraps `rtk proxy` and `bash` or `sh` with `-c` or `-lc` around one simple command. At each `rtk` it checks for a missing helper before inspecting the child.
+
+| Exit code | Innermost executable or shell syntax | Event per adapter invocation |
+| --- | --- | --- |
+| 1 | `grep`, `rg`, `egrep`, `fgrep`, `diff`, `test`, `[` | One observation per executable basename |
+| 2 | `ls` | One observation |
+| 127 | `rtk` when the shell reports that `rtk` itself is missing | One observation |
+| Any other failure | Includes ambiguous commands such as negation, pipelines, command lists, substitutions and unknown wrappers | Finding eligible for review on every occurrence |
+
+The first observation for each basename and exit code retains its evidence and consumes no live review.
 
 The runner starts a separate reviewer process for each invocation. The reviewer reads one JSON payload on stdin and returns one JSON object on stdout. For a live checkpoint, choose `observe` or `steer`. For a stage receipt, choose `accept`, `revise`, or `blocked`. Include `decision`, `reason`, and `assessments`. Both `steer` and `revise` require a nonempty correction in `message`, up to 6000 characters.
 
-Each assessment includes `intent_id`, `status`, `evidence_ids`, and `reason`. The payload’s `valid_evidence_ids` lists all evidence events, including those older than the recent history window. Use only these IDs in assessments. Every status except `unverified` requires at least one. The payload’s `allowed_statuses` includes `unverified`, `planned`, `partial`, and `contradicted` during research and make-plan. Later stages also allow `verified` when actual execution evidence supports the intent. To `accept` a stage, assess every current intent and confirm the agent returned a complete receipt. The runner checks the references. The reviewer judges whether the cited evidence establishes the intent.
+Each assessment includes `intent_id`, `status`, `evidence_ids`, and `reason`. The payload’s `valid_evidence_ids` lists all evidence events, including those older than the recent history window. Use only these IDs in assessments. Every status except `unverified` requires at least one. The payload’s `allowed_statuses` includes `unverified`, `planned`, `partial`, and `contradicted` during research and make-plan. Later stages also allow `verified` when actual execution evidence supports the intent. If a live or stage review payload omits `allowed_statuses`, the Codex adapter requires `stage` to derive them. To `accept` a stage, assess every current intent and confirm the agent returned a complete receipt. The runner checks the references. The reviewer judges whether the cited evidence establishes the intent.
 
 If a stage or learning reviewer exits successfully with an invalid answer, including invalid UTF-8, unpaired surrogates in review text, or excessively nested JSON, the runner sends the same review context once more with the validation error. A second invalid answer records a `review-rejected` event and exits with an error and a retry command. For a pending stage, repeat the original `run` command to review the saved receipt before dispatching more work. For learning, use `learn RUN --reviewer '<reviewer command>'` to finish the review against the saved terminal outcome.
 
