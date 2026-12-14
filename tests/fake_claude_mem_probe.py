@@ -1,7 +1,8 @@
 """A host launch probe for tests: 'launches' a stage agent and a reviewer and records them as Claude-Mem's hooks would.
 
 Modes (FAKE_CLAUDE_MEM_PROBE): ok, fail, no-context, unrecorded (a valid timeline answer but no recorded session), empty (new project),
-agent-only (no reviewer launch), shared-session (both launches recorded in one session).
+agent-only (no reviewer launch), shared-session (launches recorded in one session),
+ignore-stages (a workspace-write agent and a reviewer whatever the stages). Otherwise it launches what the stages need.
 """
 import json
 import os
@@ -10,7 +11,7 @@ import sqlite3
 import sys
 import uuid
 
-json.loads(sys.stdin.read())
+stages = json.loads(sys.stdin.read()).get('stages')
 mode = os.environ.get('FAKE_CLAUDE_MEM_PROBE', 'ok')
 if mode == 'fail':
     print('worker unavailable', file=sys.stderr)
@@ -19,7 +20,13 @@ project = 'proj' if mode != 'empty' else 'new-' + uuid.uuid4().hex[:6]
 db = sqlite3.connect(Path(os.environ['CLAUDE_MEM_DATA_DIR']) / 'claude-mem.db')
 launches = []
 shared = uuid.uuid4().hex
-for role, readonly in (('agent', False),) if mode == 'agent-only' else (('agent', False), ('reviewer', True)):
+modes = {s in ('research', 'make-plan') for s in stages} if isinstance(stages, list) else {True, False}
+roles = [('agent', m) for m in (True, False) if m in modes] + [('reviewer', True)]
+if mode == 'agent-only':
+    roles = roles[:-1] or [('agent', False)]
+elif mode == 'ignore-stages':
+    roles = [('agent', False), ('reviewer', True)]
+for role, readonly in roles:
     token = 'cmem-build-probe-' + uuid.uuid4().hex[:12]
     session = shared if mode == 'shared-session' else uuid.uuid4().hex
     if mode != 'unrecorded':

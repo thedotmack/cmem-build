@@ -226,6 +226,7 @@ def init(request, intent, cwd, endpoint, home=DEFAULT_HOME, previous_run=None):
 
 
 CLAUDE_MEM_HOSTS = ('codex', 'command', 'claude-code')
+READ_ONLY_STAGES = ('research', 'make-plan')  # their agents only read; later stages' agents may change the workspace
 CODEX_HOOKS = ('context', 'session-init', 'observation')  # Claude-Mem's Codex hooks: timeline in, session and observations out
 ADAPTER = Path(__file__).resolve().with_name('codex_adapter.py')
 
@@ -388,10 +389,13 @@ def check_claude_mem(host, cwd, probe=None, stages=None):
     args = [sys.executable, str(ADAPTER), 'probe'] if host == 'codex' else probe
     launches = [verify_launch(host, db, x, wait)
                 for x in launch_probe(host, cwd, int(os.environ.get('CMEM_BUILD_CLAUDE_MEM_PROBE_TIMEOUT') or 900), args, stages)]
-    missing = [r for r in (('agent', 'reviewer') if stages is None or stages else ('reviewer',)) if r not in {x['role'] for x in launches}]
+    # Every agent this run may start must be covered: a stage agent in each sandbox its stages use, and the read-only reviewer.
+    needed = {('agent', s in READ_ONLY_STAGES) for s in (STAGES if stages is None else stages)} | {('reviewer', True)}
+    missing = sorted(needed - {(x['role'], x['sandbox'] == 'read-only') for x in launches})
     if missing:
-        raise not_ready(host, f'the launch probe verified no {" or ".join(missing)} launch; a stage agent and a reviewer must both be launched and recorded.',
-                        'make the probe launch both roles (see docs/RUNTIME.md, Claude-Mem readiness).')
+        names = ', '.join(f'{"read-only" if ro else "workspace-write"} {role}' for role, ro in missing)
+        raise not_ready(host, f'the launch probe verified no {names} launch; every agent this run may start must be launched and recorded.',
+                        'make the probe launch a stage agent in each sandbox the requested stages use, and a read-only reviewer (see docs/RUNTIME.md, Claude-Mem readiness).')
     sessions = [x.pop('session') for x in launches]
     if len(set(sessions)) != len(sessions):
         raise not_ready(host, 'two probe launches matched the same recorded Claude-Mem session.',
@@ -403,9 +407,11 @@ def check_claude_mem(host, cwd, probe=None, stages=None):
     return ready
 
 
-def require_claude_mem(path, state, host, probe):
+def require_claude_mem(path, state, host, probe, reviewer_only=False):
     stage = current_stage(state)
-    stages = list(STAGES[STAGES.index(stage):STAGES.index(state['endpoint'])+1]) if stage else []
+    # Only an active run dispatches more stages; otherwise only a reviewer (stage or learning) may start.
+    stages = (list(STAGES[STAGES.index(stage):STAGES.index(state['endpoint'])+1])
+              if stage and state['status'] == 'active' and not reviewer_only else [])
     ready = check_claude_mem(host, state['cwd'], probe, stages)
     event(state, 'claude-mem-ready', **ready)
     save(path, state)
@@ -1192,7 +1198,7 @@ def main(argv=None):
             if state['learning'] is not None: raise ValueError('This run already has a learning review.')
             if a.input: out=record_learning(path,state,read_json(a.input))
             else:
-                require_claude_mem(path,state,a.claude_mem_host,command(a.claude_mem_probe))
+                require_claude_mem(path,state,a.claude_mem_host,command(a.claude_mem_probe),reviewer_only=True)
                 out=automated_review(path,state,command(a.reviewer),a.review_timeout,'learning')
         elif a.cmd=='apply': adopt(path,state,a.skill_root);out=state['learning']
         elif a.cmd=='run':

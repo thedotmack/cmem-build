@@ -58,7 +58,8 @@ class ReadinessTest(unittest.TestCase):
         ready = [e for e in state['events'] if e['kind'] == 'claude-mem-ready']
         self.assertEqual(len(ready), 1)
         self.assertEqual((ready[0]['host'], ready[0]['timeline'], ready[0]['worker_version']), ('command', 'present', 'fixture'))
-        self.assertEqual([(x['role'], x['timeline_row'], x['tool_events']) for x in ready[0]['launches']], [('agent', '#S1', 1), ('reviewer', '#S1', 1)])
+        self.assertEqual([(x['role'], x['sandbox'], x['timeline_row'], x['tool_events']) for x in ready[0]['launches']],
+                         [('agent', 'read-only', '#S1', 1), ('reviewer', 'read-only', '#S1', 1)])
         self.assertLess(state['events'].index(ready[0]), next(i for i, e in enumerate(state['events']) if e['kind'] == 'dispatch'))
         self.assertNotIn('additionalContext', (self.path / 'state.json').read_text())
 
@@ -84,7 +85,9 @@ class ReadinessTest(unittest.TestCase):
         self.assert_not_started(self.run_build({'FAKE_CLAUDE_MEM_PROBE': 'unrecorded'}), 'recorded no session for the agent launch')
         self.assert_not_started(self.run_build({'CMEM_BUILD_CLAUDE_MEM_PROBE': ''}), 'needs a launch probe')
         # A verified agent alone is not enough: the reviewer must be launched and recorded in its own session.
-        self.assert_not_started(self.run_build({'FAKE_CLAUDE_MEM_PROBE': 'agent-only'}), 'verified no reviewer launch')
+        self.assert_not_started(self.run_build({'FAKE_CLAUDE_MEM_PROBE': 'agent-only'}), 'verified no read-only reviewer launch')
+        # A Research run needs a verified read-only agent; the read-only reviewer does not stand in for it.
+        self.assert_not_started(self.run_build({'FAKE_CLAUDE_MEM_PROBE': 'ignore-stages'}), 'verified no read-only agent launch')
         self.assert_not_started(self.run_build({'FAKE_CLAUDE_MEM_PROBE': 'shared-session'}), 'same recorded Claude-Mem session')
         self.assertFalse([e for e in runner.load(self.path)['events'] if e['kind'] == 'claude-mem-ready'])
 
@@ -108,6 +111,23 @@ class ReadinessTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn('Claude-Mem is not ready', result.stderr)
         self.assertFalse(script.with_suffix('.jsonl').exists())
+
+    def test_learning_on_a_blocked_run_needs_only_a_verified_reviewer(self):
+        self.path = runner.init(self.root / 'request.md', self.root / 'intent.md', self.root, 'do', self.root / 'home')
+        self.assertEqual(self.cli('prepare', str(self.path)).returncode, 0)
+        state = runner.load(self.path)
+        runner.record_result(self.path, state, {'status': 'blocked', 'summary': 'Missing input.', 'evidence': []})
+        runner.apply_review(self.path, state, {'decision': 'blocked', 'reason': 'Input required.'})
+        result = self.cli('learn', str(self.path), '--reviewer', json.dumps([sys.executable, str(FIXTURE), 'reviewer']),
+                          env={'FAKE_CLAUDE_MEM_PROBE': 'agent-only'})  # only the reviewer launch is left out
+        self.assertIn('verified no read-only reviewer launch', result.stderr)
+        result = self.cli('learn', str(self.path), '--reviewer', json.dumps([sys.executable, str(FIXTURE), 'reviewer']))
+        self.assertNotIn('Claude-Mem is not ready', result.stderr)
+        ready = [e for e in runner.load(self.path)['events'] if e['kind'] == 'claude-mem-ready']
+        self.assertEqual([(x['role'], x['sandbox']) for x in ready[-1]['launches']], [('reviewer', 'read-only')])
+        with patch.object(runner, 'check_claude_mem', return_value={'host': 'command', 'launches': [], 'timeline': 'present'}) as check:
+            runner.require_claude_mem(self.path, runner.load(self.path), 'command', None)
+        self.assertEqual(check.call_args.args[3], [])  # a blocked run dispatches no more stages
 
     def test_new_project_is_ready_with_an_empty_timeline(self):
         with patch.dict(os.environ, {'FAKE_CLAUDE_MEM_PROBE': 'empty'}):
