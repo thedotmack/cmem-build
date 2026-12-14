@@ -115,6 +115,8 @@ class ReviewContractTest(unittest.TestCase):
 
     def test_native_and_codex_reviewers_receive_the_same_pillar_instructions(self):
         path, state = self.start_run()
+        self.assertFalse((Path(state['cwd']) / 'skills/prompt-audit/SKILL.md').exists())
+        audit = (path / 'skills/prompt-audit.md').read_text(encoding='utf-8')
         runner.prepare(path, state)
         runner.record_checkpoint(path, state, {'kind': 'finding', 'summary': 'Missing input.'})
         live = runner.review_payload(path, state)
@@ -133,7 +135,24 @@ class ReviewContractTest(unittest.TestCase):
                     self.assertIn(word, instructions)
                 rules, data = capture_prompt(payload)
                 self.assertIn(instructions, rules)
+                self.assertEqual(payload['audit'], audit)
+                self.assertEqual(data['audit'], audit)
                 self.assertEqual(data['pillars'], (path / 'skills' / 'PILLARS.md').read_bytes().decode())
+
+    def test_live_and_stage_check_audit_snapshot_only_when_pillars_apply(self):
+        path, state = self.start_run()
+        runner.prepare(path, state)
+        runner.record_checkpoint(path, state, {'kind': 'finding', 'summary': 'Missing input.'})
+        live = runner.load(path)
+        runner.apply_review(path, state, {'decision': 'observe', 'reason': 'Awaiting receipt.'})
+        runner.record_result(path, state, {'status': 'blocked', 'summary': 'Missing input.'})
+        (path / 'skills/prompt-audit.md').write_text('Changed after init.', encoding='utf-8')
+        for pending in (live, state):
+            with self.subTest(kind=pending['pending']['type']):
+                with self.assertRaisesRegex(ValueError, 'Run skill snapshot changed: prompt-audit'):
+                    runner.review_payload(path, pending)
+                del pending['pillars_sha256']
+                self.assertNotIn('audit', runner.review_payload(path, pending))
 
     def test_missing_stage_rejected_before_codex_when_deriving_statuses(self):
         for kind in ('live', 'stage'):
