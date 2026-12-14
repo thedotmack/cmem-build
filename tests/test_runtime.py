@@ -266,6 +266,16 @@ class RuntimeTest(unittest.TestCase):
                 with b.lock(self.path):pass
             p=subprocess.run([sys.executable,str(SCRIPT),'status',str(self.path)],capture_output=True,text=True)
             self.assertEqual(p.returncode,0,p.stderr)
+    def test_make_plan_wording(self):
+        skill = (ROOT / 'skills' / 'make-plan' / 'SKILL.md').read_text(encoding='utf-8')
+        wording = ' '.join(skill.split())
+        self.assertIn('For a dated milestone, work backward from its cutoff', wording)
+        self.assertIn('so required checks and decisions fit the time remaining', wording)
+        self.assertIn('State a provisional assumption when an open choice allows work to proceed', wording)
+        self.assertIn('Present a brief Goal, Now, Idea, Steps and Not now summary', wording)
+        self.assertIn('Link to the complete plan in the final response', wording)
+        self.assertIn('or include it there in full if no accessible artifact is available', wording)
+
     def test_plugin_manifest_skill_names(self):
         m=json.loads((ROOT/'.claude-plugin/plugin.json').read_text());self.assertEqual(m['name'],'cmem-build')
         self.assertRegex(m['version'], r'\A(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}\Z')
