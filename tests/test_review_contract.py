@@ -1,0 +1,116 @@
+import importlib.util
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+SCRIPTS = Path(__file__).resolve().parents[1] / 'skills/cmem-build/scripts'
+
+
+def load_script(name):
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / (name + '.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+runner = load_script('cmem_build')
+adapter = load_script('codex_adapter')
+PLANNING_STATUSES = {'unverified', 'planned', 'partial', 'contradicted'}
+
+
+def capture_prompt(payload):
+    with (patch.object(sys, 'argv', ['codex_adapter.py', 'reviewer']),
+          patch.object(sys, 'stdin', io.StringIO(json.dumps(payload))),
+          patch.object(sys, 'stdout', io.StringIO()),
+          patch.object(adapter, 'execute', return_value={}) as execute):
+        adapter.main()
+    execute.assert_called_once()
+    rules, data = execute.call_args.args[0].split('\n', 1)
+    return rules, json.loads(data)
+
+
+class ReviewContractTest(unittest.TestCase):
+    def start_run(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        request, intent = root/'request.md', root/'intent.md'
+        request.write_text('Produce an artifact.')
+        intent.write_text('- Deliver the artifact.\n')
+        path = runner.init(request, intent, root, 'do', root/'home')
+        return path, runner.load(path)
+
+    def test_all_evidence_ids_survive_history_window(self):
+        path, state = self.start_run()
+        runner.prepare(path, state)
+        rows = [{'kind': 'document', 'ref': f'file-{i}', 'description': 'Report'} for i in range(32)]
+        result = runner.record_result(path, state, {'status': 'complete', 'summary': 'Reports', 'evidence': rows})
+        payload = runner.review_payload(path, state)
+        all_ids = runner.find_event(state, result)['evidence']
+        self.assertNotIn(all_ids[0], [e['id'] for e in payload['evidence_and_history']])
+        self.assertEqual(payload['valid_evidence_ids'], all_ids)
+        self.assertEqual(capture_prompt(payload)[1]['valid_evidence_ids'], all_ids)
+
+    def test_checkpoint_without_evidence(self):
+        path, state = self.start_run()
+        runner.prepare(path, state)
+        checkpoint = runner.record_checkpoint(path, state, {'kind': 'finding', 'summary': 'Initial finding'})
+        payload = runner.review_payload(path, state)
+        self.assertEqual(payload['event']['id'], checkpoint)
+        self.assertEqual(payload['valid_evidence_ids'], [])
+        rules, prompt_data = capture_prompt(payload)
+        self.assertEqual(prompt_data['valid_evidence_ids'], [])
+        self.assertIn('cite only IDs from valid_evidence_ids', rules)
+        self.assertIn('Every status except unverified needs evidence', rules)
+
+    def test_stage_statuses_in_payload_and_prompt(self):
+        path, state = self.start_run()
+        for stage in ('research', 'make-plan', 'do'):
+            with self.subTest(stage=stage):
+                runner.prepare(path, state)
+                runner.record_result(path, state, {'status': 'complete', 'summary': 'Report', 'evidence': [
+                    {'kind': 'document', 'ref': stage, 'description': 'Report'}]})
+                payload = runner.review_payload(path, state)
+                expected = PLANNING_STATUSES | ({'verified'} if stage == 'do' else set())
+                self.assertEqual(set(payload['allowed_statuses']), expected)
+                rules, prompt_data = capture_prompt(payload)
+                self.assertEqual(set(prompt_data['allowed_statuses']), expected)
+                self.assertIn('unavailable during research and make-plan', rules)
+                runner.apply_review(path, state, {'decision': 'accept', 'reason': 'Reviewed', 'assessments': [
+                    {'intent_id': 'I01', 'status': 'planned', 'evidence_ids': payload['event']['evidence'],
+                     'reason': 'Documented'}]})
+
+    def test_legacy_review_payloads(self):
+        history = [{'id': 'E00001', 'kind': 'evidence'}, {'id': 'E00002', 'kind': 'checkpoint'}]
+        for kind, stage in [('live', 'do'), ('stage', 'make-plan'), ('learning', None)]:
+            with self.subTest(kind=kind):
+                if kind == 'learning':
+                    payload = {'type': kind, 'history': history}
+                else:
+                    payload = {'type': kind, 'stage': stage, 'evidence_and_history': history}
+                rules, prompt_data = capture_prompt(payload)
+                self.assertEqual(prompt_data['valid_evidence_ids'], ['E00001'])
+                self.assertIn('every evidence_ids field', rules)
+                if stage:
+                    expected = PLANNING_STATUSES | ({'verified'} if stage == 'do' else set())
+                    self.assertEqual(set(prompt_data['allowed_statuses']), expected)
+
+    def test_explicit_empty_contract_overrides_history_and_stage_defaults(self):
+        payload = {'type': 'live', 'stage': 'do', 'valid_evidence_ids': [], 'allowed_statuses': ['unverified'],
+                   'evidence_and_history': [{'id': 'E00001', 'kind': 'evidence'}]}
+        _, prompt_data = capture_prompt(payload)
+        self.assertEqual(prompt_data['valid_evidence_ids'], [])
+        self.assertEqual(prompt_data['allowed_statuses'], ['unverified'])
+
+    def test_legacy_stage_with_sparse_or_missing_history(self):
+        sparse = [None, 'note', {}, {'kind': 'evidence'}, {'kind': 'evidence', 'id': 'E00001'}]
+        for history, expected in [({}, []), ({'history': None}, []), ({'history': []}, []), ({'history': sparse}, ['E00001'])]:
+            with self.subTest(history=history):
+                rules, prompt_data = capture_prompt({'type': 'stage', 'stage': 'research', **history})
+                self.assertEqual(prompt_data['valid_evidence_ids'], expected)
+                self.assertIn('Never invent a result', rules)

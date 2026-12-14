@@ -1,10 +1,12 @@
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[1]
 SCRIPT=ROOT/'skills/cmem-build/scripts/cmem_build.py'
@@ -66,6 +68,51 @@ class RuntimeTest(unittest.TestCase):
     def test_bad_evidence_ref(self):
         s=self.start();self.stage(s);d=self.review(s);d['assessments'][0]['evidence_ids']=['invented']
         with self.assertRaisesRegex(ValueError,'unknown'):b.apply_review(self.path,s,d)
+    def test_review_correction_limit(self):
+        for choice in ('steer', 'revise'):
+            for length in (1201, 6000, 6001):
+                with self.subTest(choice=choice, length=length):
+                    state = self.start()
+                    if choice == 'steer':
+                        b.prepare(self.path, state)
+                        b.record_checkpoint(self.path, state, {'kind': 'finding', 'summary': 'fixture'})
+                    else:
+                        self.stage(state)
+                    message = 'x' * length
+                    decision = {'decision': choice, 'reason': 'fixture', 'message': message}
+                    if length == 6001:
+                        before = b.load(self.path)
+                        with self.assertRaisesRegex(ValueError, 'review.message.*6000'):
+                            b.apply_review(self.path, state, decision)
+                        self.assertEqual(state, before)
+                        self.assertEqual(b.load(self.path), before)
+                    else:
+                        self.assertEqual(b.apply_review(self.path, state, decision), message)
+                        saved = b.load(self.path)
+                        self.assertIsNone(saved['pending'])
+                        self.assertEqual(saved['steering'][-1]['message'], message)
+
+    def test_reviewer_timeout_precedence(self):
+        env_name = 'CMEM_BUILD_REVIEW_TIMEOUT'
+        for cmd in ('run', 'learn'):
+            for env, flags, expected in ((None, [], 1200), ('77', [], 77), ('77', ['--review-timeout', '99'], 99)):
+                with self.subTest(cmd=cmd, env=env, flags=flags), patch.dict(os.environ):
+                    if env is None:
+                        os.environ.pop(env_name, None)
+                    else:
+                        os.environ[env_name] = env
+                    state = self.start('research')
+                    self.stage(state)
+                    args = [cmd, str(self.path), '--reviewer', 'fixture-reviewer', *flags]
+                    if cmd == 'learn':
+                        b.apply_review(self.path, state, self.review(state))
+                    else:
+                        args.extend(['--agent', 'fixture-agent'])
+                    error = subprocess.TimeoutExpired('fixture-reviewer', expected)
+                    with patch.object(b.subprocess, 'run', side_effect=error) as reviewer:
+                        with self.assertRaises(subprocess.TimeoutExpired):
+                            b.main(args)
+                    self.assertEqual(reviewer.call_args.kwargs['timeout'], expected)
     def test_no_receipt_no_completion_and_no_double_dispatch(self):
         s=self.start()
         with self.assertRaises(ValueError):b.record_result(self.path,s,{'status':'complete','summary':'no dispatch','evidence':[]})
