@@ -380,7 +380,16 @@ def steering_dispositions(state,obj,deferred=()):
     def acked(iv): return ack is True or (isinstance(ack,list) and iv['id'] in ack)
     live=live_interventions(state)
     live_ids={iv['id'] for iv in live}
-    carried=set((find_event(state,state.get('inflight')) or {}).get('steering',[]))
+    dispatch=find_event(state,state.get('inflight')) or {}
+    if 'steering' in dispatch:
+        carried=set(dispatch['steering'])
+    elif dispatch:
+        # Dispatched by an older runner, whose prompt carried the latest five corrections made before it.
+        ids=[e['id'] for e in state['events']]
+        before=[s for s in state['steering'] if s['id'] in ids and ids.index(s['id'])<ids.index(dispatch['id'])]
+        carried={s['id'] for s in before[-5:]}
+    else:
+        carried=set()
     prompted=[s for s in state['steering'] if s['id'] in carried and s['id'] not in live_ids and not s.get('applied') and current_intent(state,s)]
     return [(s,acked(s),False) for s in prompted]+[(iv,iv['id'] not in deferred and acked(iv),True) for iv in live]
 
