@@ -13,11 +13,12 @@ ADAPTER = [sys.executable, str(SCRIPTS / 'codex_adapter.py')]
 RUNNER = [sys.executable, str(SCRIPTS / 'cmem_build.py')]
 
 
-def command_events(cases):
+def command_events(cases, outputs=None):
     events = [{'type': 'thread.started', 'thread_id': 'thread'}]
     for ident, command, code in cases:
         events.append({'type': 'item.completed', 'item': {
-            'type': 'command_execution', 'id': ident, 'command': command, 'exit_code': code}})
+            'type': 'command_execution', 'id': ident, 'command': command, 'exit_code': code,
+            'aggregated_output': (outputs or {}).get(ident, '')}})
     return events
 
 
@@ -50,7 +51,8 @@ class CommandEventTest(unittest.TestCase):
             ('unknown', None, 1),
         ]
         skipped = [('success', 'test -f file', 0), ('duplicate', '/bin/grep other file', 1)]
-        events = command_events(observations + findings + skipped)
+        events = command_events(observations + findings + skipped,
+                                {'helper': 'sh: 1: rtk: not found\n'})
         expected = {f'codex:thread:{ident}': kind
                     for kind, group in [('observation', observations), ('finding', findings)]
                     for ident, command, code in group}
@@ -64,14 +66,14 @@ class CommandEventTest(unittest.TestCase):
                 self.assertEqual(len(rows) - 1, len(expected))
                 self.assertEqual({e['evidence'][0]['ref']: e['kind'] for e in rows[:-1]}, expected)
 
-    def run_with_budget(self, cases, budget):
+    def run_with_budget(self, cases, budget, outputs=None):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             request = root / 'request.md'
             intent = root / 'intent.md'
             request.write_text('Inspect the fixture.')
             intent.write_text('- Inspect the fixture.\n')
-            with fake_codex(root, command_events(cases)) as log:
+            with fake_codex(root, command_events(cases, outputs)) as log:
                 init = subprocess.run(RUNNER + ['init', '--cwd', tmp, '--home', tmp,
                                       '--request', str(request), '--intent', str(intent),
                                       '--endpoint', 'make-plan'], check=True, text=True,
@@ -86,12 +88,12 @@ class CommandEventTest(unittest.TestCase):
 
     def test_live_budget_reserved_for_finding(self):
         modes, rows = self.run_with_budget([
-            ('grep-first', "/bin/bash -lc 'LC_ALL=C grep -q absent README.md'", 1),
-            ('grep-repeat', '/usr/bin/grep missing two', 1),
+            ('grep-first', 'grep TODO$ README.md', 1),
+            ('grep-repeat', "/bin/bash -lc 'LC_ALL=C grep TODO$ README.md'", 1),
             ('rg-anchor', 'LANG=C LABEL="two words" rg "TODO$" README.md', 1),
             ('rtk', "/bin/bash -lc 'rtk ls'", 127),
             ('crash', 'grep x file', 139),
-        ], budget=1)
+        ], budget=1, outputs={'rtk': '/bin/bash: line 1: rtk: command not found\n'})
         self.assertEqual(modes, ['agent', 'live', 'stage'])
         by_id = {row['id']: row for row in rows}
         observations = [e for e in rows if e['kind'] == 'observation']
@@ -108,6 +110,27 @@ class CommandEventTest(unittest.TestCase):
         self.assertEqual(by_id[crash['evidence'][0]]['ref'], 'codex:thread:crash')
         self.assertIn('139', crash['summary'])
         self.assertEqual(by_id[reviews[1]['source']]['kind'], 'stage-result')
+
+    def test_missing_rtk_and_missing_child_share_an_exit_code(self):
+        command = 'rtk proxy npm test'
+        modes, rows = self.run_with_budget([
+            ('helper', command, 127),
+            ('child', command, 127),
+            ('helper-repeat', command, 127),
+        ], budget=1, outputs={
+            'helper': 'bash: line 1: rtk: command not found\n',
+            'child': 'sh: 1: npm: not found\n',
+            'helper-repeat': 'zsh:1: command not found: rtk\n',
+        })
+        self.assertEqual(modes, ['agent', 'live', 'stage'])
+        by_id = {row['id']: row for row in rows}
+        observation, = [e for e in rows if e['kind'] == 'observation']
+        self.assertEqual(by_id[observation['evidence'][0]]['ref'], 'codex:thread:helper')
+        review, = [e for e in rows if e.get('review_type') == 'live']
+        finding = by_id[review['source']]
+        self.assertEqual(finding['checkpoint_kind'], 'finding')
+        self.assertEqual(by_id[finding['evidence'][0]]['ref'], 'codex:thread:child')
+        self.assertFalse(any(e.get('ref') == 'codex:thread:helper-repeat' for e in rows))
 
     def test_retried_finding_preserves_evidence_and_live_budget(self):
         modes, rows = self.run_with_budget([

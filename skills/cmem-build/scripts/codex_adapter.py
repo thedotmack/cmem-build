@@ -41,6 +41,7 @@ WORD_PART = r"""
     (?:
         [^'"\\ \t\r\n;&|()<>`$#]  # ordinary unquoted word character
       | \\[^\n]                    # escaped character
+      | \$(?=[ \t]|\Z)             # literal dollar at the end of an unquoted word
       | '[^']*'                    # single-quoted literal
       | "(?:[^"\\`$]|\\[^\n]|\$(?="))*"  # a dollar just before the closing quote is literal
     )
@@ -48,6 +49,10 @@ WORD_PART = r"""
 SIMPLE_COMMAND = re.compile(rf"(?:{WORD_PART}|[ \t\r])*", re.VERBOSE)
 ENV_ASSIGNMENT = re.compile(rf"[ \t\r]*[A-Za-z_][A-Za-z0-9_]*={WORD_PART}*", re.VERBOSE)
 SHELLS = {'sh', 'bash', 'dash', 'ksh', 'zsh'}
+MISSING_RTK = re.compile(
+    r'(?:[^\s:]*/)?(?:sh|bash|dash|ksh|zsh): *(?:(?:line )?\d+: *)?'
+    r'(?:rtk: (?:command )?not found|command not found: rtk)'
+)
 EXIT_ONE_OBSERVATIONS = {'grep', 'rg', 'egrep', 'fgrep', 'diff', 'test', '['}
 
 
@@ -73,9 +78,12 @@ def command_head(command):
 def emit_command_event(item, ref, seen_failures):
     code = item['exit_code']
     head = command_head(item.get('command'))
-    benign = ((head == 'rtk' and code == 127) or (head == 'ls' and code == 2)
+    output = item.get('aggregated_output')
+    missing_rtk = (head == 'rtk' and code == 127 and isinstance(output, str)
+                   and MISSING_RTK.fullmatch(output.strip()) is not None)
+    benign = (missing_rtk or (head == 'ls' and code == 2)
               or (head in EXIT_ONE_OBSERVATIONS and code == 1))
-    signature = (head, code)
+    signature = (head, code, benign)
     repeated = signature in seen_failures
     if benign and repeated:
         return
