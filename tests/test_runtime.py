@@ -215,6 +215,7 @@ class RuntimeTest(unittest.TestCase):
             self.assertEqual(p.returncode,0,p.stderr)
     def test_plugin_manifest_skill_names(self):
         m=json.loads((ROOT/'.claude-plugin/plugin.json').read_text());self.assertEqual(m['name'],'cmem-build')
+        self.assertRegex(m['version'], r'\A(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}\Z')
         for name in ['cmem-build','idea','intent',*b.STAGES,'prompt-intelligence','prompt-designer','prompt-audit']:
             self.assertIn('\nname: '+name+'\n',(ROOT/'skills'/name/'SKILL.md').read_text())
 
