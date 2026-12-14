@@ -620,7 +620,7 @@ def adopt(path,state,skill_root):
     if not record or record['decision']!='propose' or record['applied']: raise ValueError('No unapplied proposal.')
     target=Path(skill_root).resolve()/record['skill']/'SKILL.md'
     if target.is_symlink() or target.parent.is_symlink(): raise ValueError('Refusing symlink target.')
-    before=read_exact_text(target)
+    before = read_exact_text(target) if 'pillars_sha256' in state else target.read_text(encoding='utf-8')
     if digest(before)!=record['base_sha256']: raise ValueError('Skill changed since the reviewed run. Refusing stale proposal.')
     if digest(record['after'])!=record['new_sha256']: raise ValueError('Proposal content changed.')
     if state.get('pillars_sha256') is not None:

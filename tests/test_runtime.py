@@ -358,9 +358,13 @@ class RuntimeTest(unittest.TestCase):
         b.adopt(self.path, state, target.parents[1])
         self.assertEqual(target.read_bytes(), reviewed.encode())
 
-    def test_legacy_run_adopts_without_a_pillar_check(self):
+    def test_legacy_run_adopts_unchanged_crlf_skill(self):
         state = self.start('research')
         del state['pillars_sha256']
+        snapshot = self.path / 'skills' / 'research.md'
+        normalized = snapshot.read_text(encoding='utf-8')
+        snapshot.write_bytes(normalized.encode('utf-8'))
+        state['skills']['research'] = b.digest(normalized)
         self.stage(state)
         b.apply_review(self.path, state, self.review(state))
         before = b.read_skill(self.path, 'research', state)
@@ -370,9 +374,36 @@ class RuntimeTest(unittest.TestCase):
             'evidence_ids': [state['results'][0]['result']], 'new_text': before + '\nCite the outcome.'})
         target = self.root / 'skills' / 'research' / 'SKILL.md'
         target.parent.mkdir(parents=True)
-        target.write_text(before)
-        b.adopt(self.path, state, target.parents[1])
-        self.assertEqual(target.read_text(), record['after'])
+        crlf = before.replace('\n', '\r\n').encode('utf-8')
+        target.write_bytes(crlf + b'Edited since review.\r\n')
+        with self.assertRaisesRegex(ValueError, 'stale proposal'):
+            b.adopt(self.path, b.load(self.path), target.parents[1])
+        target.write_bytes(crlf)
+        b.adopt(self.path, b.load(self.path), target.parents[1])
+        self.assertEqual(target.read_bytes(), record['after'].encode('utf-8'))
+
+    def test_run_initialized_without_pillars_checks_exact_base_bytes(self):
+        skills = shutil.copytree(b.SKILLS, self.root / 'skills')
+        target = skills / 'research' / 'SKILL.md'
+        normalized = target.read_text(encoding='utf-8')
+        before = normalized.replace('\n', '\r\n').encode('utf-8')
+        target.write_bytes(before)
+        with patch.object(b, 'SKILLS', skills):
+            state = self.start('research')
+        self.assertIsNone(state['pillars_sha256'])
+        self.stage(state)
+        b.apply_review(self.path, state, self.review(state))
+        record = b.record_learning(self.path, state, {
+            'decision': 'propose', 'skill': 'research', 'reason': 'Fixture review.', 'alternative': 'Unknown.',
+            'next_test': 'Compare outcomes.', 'instruction_excerpt': 'Use fresh agents',
+            'evidence_ids': [state['results'][0]['result']], 'new_text': normalized + '\nCite the outcome.'})
+        target.write_bytes(normalized.encode('utf-8'))
+        with self.assertRaisesRegex(ValueError, 'stale proposal'):
+            b.adopt(self.path, state, skills)
+        target.write_bytes(before)
+        b.adopt(self.path, state, skills)
+        self.assertEqual(target.read_bytes(), record['after'].encode('utf-8'))
+
     def test_protected_skill_not_learnable(self):
         s=self.start('research');self.stage(s);b.apply_review(self.path,s,self.review(s))
         with self.assertRaisesRegex(ValueError,'executed stage'):
