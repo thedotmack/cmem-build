@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -58,6 +59,57 @@ class RuntimeTest(unittest.TestCase):
             self.stage(s);b.apply_review(self.path,s,self.review(s))
         self.assertEqual(s['status'],'endpoint-reached');self.assertEqual(b.report(s)['verified'],0)
         with self.assertRaises(ValueError):b.prepare(self.path,s)
+
+    def test_all_reviews_use_pillars_from_run_initialization(self):
+        project = self.root / 'project'
+        project.mkdir()
+        (project / 'PILLARS.md').write_text('Target project pillars.', encoding='utf-8')
+        plugin = self.root / 'plugin'
+        skills = shutil.copytree(b.SKILLS, plugin / 'skills')
+        source = plugin / 'PILLARS.md'
+        original = 'Plugin pillars — original.\r\n'
+        with patch.object(b, 'SKILLS', skills):
+            for scenario in ('edited', 'removed', 'absent at init', 'snapshot missing', 'legacy'):
+                with self.subTest(scenario=scenario):
+                    source.unlink(missing_ok=True)
+                    if scenario != 'absent at init':
+                        source.write_bytes(original.encode('utf-8'))
+                    path = b.init(self.req, self.intent, project, 'research', self.root / 'home')
+                    source.write_text('Later plugin pillars.', encoding='utf-8')
+                    if scenario == 'removed':
+                        source.unlink()
+                    if scenario in ('snapshot missing', 'legacy'):
+                        (path / 'skills' / 'PILLARS.md').unlink()
+                    expected = original if scenario in ('edited', 'removed') else ''
+                    state = b.load(path)
+                    if scenario == 'legacy':
+                        del state['pillars_sha256']
+                    b.prepare(path, state)
+                    b.record_checkpoint(path, state, {'kind': 'finding', 'summary': 'Input missing.'})
+                    self.assertEqual(b.review_payload(path, state)['pillars'], expected)
+                    b.apply_review(path, state, {'decision': 'observe', 'reason': 'Check the input.'})
+                    b.record_result(path, state, {'status': 'blocked', 'summary': 'Input unavailable.'})
+                    self.assertEqual(b.review_payload(path, state)['pillars'], expected)
+                    b.apply_review(path, state, {'decision': 'blocked', 'reason': 'Input required.'})
+                    self.assertEqual(b.learning_payload(path, state)['pillars'], expected)
+
+    def test_modified_pillars_snapshot_rejected_by_reviewers(self):
+        state = self.start('research')
+        b.prepare(self.path, state)
+        b.record_checkpoint(self.path, state, {'kind': 'finding', 'summary': 'Input missing.'})
+        live = b.load(self.path)
+        b.apply_review(self.path, state, {'decision': 'observe', 'reason': 'Check the input.'})
+        b.record_result(self.path, state, {'status': 'blocked', 'summary': 'Input unavailable.'})
+        stage = b.load(self.path)
+        b.apply_review(self.path, state, {'decision': 'blocked', 'reason': 'Input required.'})
+        snapshot = self.path / 'skills' / 'PILLARS.md'
+        snapshot.write_bytes(snapshot.read_bytes() + b'Changed during the run.')
+        for pending in (live, stage):
+            with self.subTest(kind=pending['pending']['type']), self.assertRaisesRegex(ValueError, 'pillars snapshot changed'):
+                b.review_payload(self.path, pending)
+        with self.assertRaisesRegex(ValueError, 'pillars snapshot changed'):
+            b.learning_payload(self.path, state)
+
     def test_cannot_verify_from_planning(self):
         s=self.start();self.stage(s,kind='test')
         with self.assertRaisesRegex(ValueError,'actual execution'):b.apply_review(self.path,s,self.review(s,status='verified'))

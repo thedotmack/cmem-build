@@ -94,6 +94,28 @@ def bullets(path):
     return result
 
 
+def snapshot_pillars(path):
+    try:
+        body = (SKILLS.parent / 'PILLARS.md').read_bytes().decode('utf-8')
+    except FileNotFoundError:
+        return None
+    atomic(Path(path) / 'skills' / 'PILLARS.md', body)
+    return digest(body)
+
+
+def read_pillars(path, state):
+    expected = state.get('pillars_sha256')
+    if expected is None:
+        return ''
+    try:
+        data = (Path(path) / 'skills' / 'PILLARS.md').read_bytes()
+    except FileNotFoundError:
+        return ''
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError('Run pillars snapshot changed.')
+    return data.decode('utf-8')
+
+
 def snapshot_skills(path):
     result = {}
     for name in ('cmem-build', 'idea', 'intent', *STAGES, 'prompt-intelligence', 'prompt-designer', 'prompt-audit'):
@@ -119,7 +141,7 @@ def init(request, intent, cwd, endpoint, home=DEFAULT_HOME, previous_run=None):
     state = {'schema': 1, 'run_id': run_id, 'cwd': str(cwd), 'endpoint': endpoint,
              'status': 'active', 'stage_index': 0, 'intent_versions': [{'version':1,'items':items,'note':'Initial human intent'}],
              'skills':snapshot_skills(path), 'attempt':0, 'pending':None, 'inflight':None, 'assessments':{}, 'results':[],
-             'events':[], 'steering':[], 'learning':None}
+             'events':[], 'steering':[], 'learning':None, 'pillars_sha256':snapshot_pillars(path)}
     if previous_run:
         prior=load(Path(previous_run))
         change=prior.get('learning')
@@ -272,6 +294,7 @@ def review_payload(path,state):
         effective=(Path(path)/dispatch['prompt']).read_text(encoding='utf-8')
         if digest(effective)!=dispatch['prompt_sha256']: raise ValueError('Effective prompt snapshot changed.')
     payload = {'type':pending['type'],'review_skill':read_skill(path,'prompt-intelligence',state),'original_request':(Path(path)/'original-request-and-human-clarifications.md').read_text(encoding='utf-8'),
+            'pillars':read_pillars(path, state),
             'intentions':intents(state),'endpoint':state['endpoint'],'stage':stage,'event':source,'effective_prompt':effective,
             'evidence_and_history':relevant,'assessment_so_far':state['assessments'],
             'valid_evidence_ids':[x['id'] for x in state['events'] if x['kind']=='evidence'],
@@ -504,6 +527,7 @@ def learning_payload(path,state):
         prompts.append({'dispatch':x['id'],'sha256':x['prompt_sha256'],'text':text})
     return {'type':'learning','review_skill':read_skill(path,'prompt-intelligence',state),'designer':read_skill(path,'prompt-designer',state),
             'audit':read_skill(path,'prompt-audit',state),'original_request':(Path(path)/'original-request-and-human-clarifications.md').read_text(encoding='utf-8'),
+            'pillars':read_pillars(path, state),
             'intentions':intents(state),'outcome':state['status'],'assessments':state['assessments'],
             'stage_skills':{n:read_skill(path,n,state) for n in STAGES},'history':state['events'],
             'effective_prompts':prompts,'previous_learning':state.get('previous_learning'),

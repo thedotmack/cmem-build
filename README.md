@@ -14,6 +14,7 @@ Prompt Intelligence runs alongside the build: inspect material events in fresh c
 
 ## Start here
 
+- [Pillars](PILLARS.md)
 - [Bootstrap outline and original Intent Spec](docs/BOOTSTRAP.md)
 - [Runtime and adapter guide](docs/RUNTIME.md)
 - [Upstream provenance](docs/PROVENANCE.md)

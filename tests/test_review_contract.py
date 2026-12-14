@@ -96,6 +96,23 @@ class ReviewContractTest(unittest.TestCase):
                 expected = PLANNING_STATUSES | ({'verified'} if stage == 'do' else set())
                 self.assertEqual(set(prompt_data['allowed_statuses']), expected)
 
+    def test_pillar_instructions_follow_each_review_contract(self):
+        pillars = 'Use the prompt-audit skill for repository text.'
+        dispositions = {
+            'stage': ('revise or blocked for a pillar violation',),
+            'live': ('steer to request a correction for a pillar violation',),
+            'learning': ('propose only when the full new_text complies with the pillars',
+                         'unchanged if no compliant revision is justified'),
+        }
+        for kind, phrases in dispositions.items():
+            with self.subTest(kind=kind):
+                rules, data = capture_prompt({'type': kind, 'stage': 'do', 'pillars': pillars})
+                self.assertEqual(data['pillars'], pillars)
+                self.assertIn('Check the proposed change against the supplied pillars', rules)
+                self.assertIn('Name each violated pillar in reason', rules)
+                for phrase in phrases:
+                    self.assertIn(phrase, rules)
+
     def test_missing_stage_rejected_before_codex_when_deriving_statuses(self):
         for kind in ('live', 'stage'):
             payload = {'type': kind, 'valid_evidence_ids': ['E00001']}
