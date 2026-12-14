@@ -510,8 +510,7 @@ def prepare(path,state,adapter=False):
     attempt=state['attempt']
     p=Path(path)/'prompts'/f'{attempt:04d}-{stage}.md'
     atomic(p,prompt)
-    ref=event(state,'dispatch',stage=stage,attempt=attempt,prompt=str(p.relative_to(path)),prompt_sha256=digest(prompt),skill_sha256=state['skills'][stage],intent_version=state['intent_versions'][-1]['version'],steering=delivered,
-            **({'adapter':True} if adapter else {}))
+    ref=event(state,'dispatch',stage=stage,attempt=attempt,prompt=str(p.relative_to(path)),prompt_sha256=digest(prompt),skill_sha256=state['skills'][stage],intent_version=state['intent_versions'][-1]['version'],steering=delivered,adapter=bool(adapter))
     state['inflight']=ref
     save(path,state)
     return {'type':'start','run_id':state['run_id'],'stage':stage,'attempt':attempt,'dispatch_id':ref,'cwd':state['cwd'],'prompt':prompt,
@@ -604,7 +603,8 @@ def steering_dispositions(state,obj,deferred=(),live_by_id=False):
     # cannot count a correction that was never sent.
     start=[e['id'] for e in state['events']].index(dispatch['id']) if dispatch else len(state['events'])
     since=state['events'][start:]
-    if dispatch.get('adapter') or any(e['kind'] in ('steering-sent','steering-deferred') for e in since):
+    # A dispatch from an older runner has no adapter field; its delivery mode is unknown, so it gets the same caution.
+    if dispatch.get('adapter') or (dispatch and 'adapter' not in dispatch) or any(e['kind'] in ('steering-sent','steering-deferred') for e in since):
         live_by_id=True
         for n,e in enumerate(since):
             if e['kind']=='intervention' and e['id'] in live_ids:
@@ -1062,6 +1062,8 @@ def adopt(path,state,skill_root):
             target=Path(skill_root).resolve()/record['skill']/'SKILL.md'
             if record.get('adopted_target') not in (None,str(target)):
                 raise ValueError(f"The revision was adopted into {record['adopted_target']}. Rerun apply with that skill root.")
+            if record.get('adopted_target') is None and not (target.is_file() and digest(read_exact_text(target))==record['new_sha256']):
+                raise ValueError('Cannot verify that this skill root holds the adopted revision. Rerun apply with the root it was adopted into.')
             flush_ledger(path,state); atomic(receipt,want); return
     if not record or record['decision']!='propose' or record['applied']: raise ValueError('No unapplied proposal.')
     target=Path(skill_root).resolve()/record['skill']/'SKILL.md'

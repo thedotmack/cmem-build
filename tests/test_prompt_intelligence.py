@@ -726,6 +726,7 @@ class RunnerLedgerTest(unittest.TestCase):
             runner.event(state, 'steering-deferred', stage='research', message='Cite it.')
             state['steering'][-1].pop('intent_version')
             runner.find_event(state, state['inflight']).pop('steering')
+            runner.find_event(state, state['inflight']).pop('adapter')
         runner.save(path, state)  # interrupted here: the correction was never sent
         return path, iv
 
@@ -761,6 +762,49 @@ class RunnerLedgerTest(unittest.TestCase):
         state = runner.load(path)
         self.assertEqual(state['inflight'], out['dispatch_id'])
         self.assertIsNotNone(runner.find_event(state, out['dispatch_id']))
+
+    def test_legacy_dispatch_interrupted_before_its_first_send(self):
+        path, state = self.start()
+        runner.prepare(path, state)
+        dispatch = runner.find_event(state, state['inflight'])
+        dispatch.pop('adapter'); dispatch.pop('steering')  # an older runner's dispatch: delivery mode unknown
+        runner.record_checkpoint(path, state, {'kind': 'finding', 'summary': 'Drift.',
+                                               'evidence': [{'kind': 'observation', 'ref': 'x', 'description': 'Drift.'}]})
+        runner.apply_review(path, state, {'decision': 'steer', 'reason': 'Drift.', 'message': 'Cite it.', 'assessments': []})
+        iv = state['steering'][-1]['id']
+        runner.save(path, state)
+        self.cli('finish', str(path), payload={'status': 'complete', 'summary': 'done', 'steering_applied': True,
+                                               'evidence': [{'kind': 'document', 'ref': 'r', 'description': 'd'}]})
+        state = runner.load(path)
+        self.assertEqual(runner.find_event(state, state['pending']['ref'])['status'], 'continue')
+        final = {r['intervention_event']: r['delivery'] for r in pi.query(runner.ledger_path(path), type='intervention')}
+        self.assertEqual(final[iv], 'next-attempt')
+        self.accept_or_revise(path, 'revise', 'Address the correction.')
+        self.assertIn(iv, self.cli('prepare', str(path))['steering_ids'])
+
+    def test_legacy_receipt_repair_verifies_the_skill_root(self):
+        path, state = self.start()
+        self.finish_stage(path, state)
+        skill = runner.read_skill(path, 'research', state)
+        self.proposal(path, state, skill + '\nCite the observed outcome.\n')
+        src = self.root / 'src'; (src / 'research').mkdir(parents=True)
+        (src / 'research' / 'SKILL.md').write_text(skill, encoding='utf-8', newline='')
+        real_atomic = runner.atomic
+        def failing(p, text):
+            if Path(p).name == 'learning.json':
+                raise OSError('disk full')
+            return real_atomic(p, text)
+        with patch.object(runner, 'atomic', side_effect=failing), self.assertRaisesRegex(OSError, 'disk full'):
+            runner.adopt(path, runner.load(path), src)
+        state = runner.load(path); state['learning'].pop('adopted_target'); runner.save(path, state)  # a legacy applied record
+        unchanged = self.root / 'unchanged'; (unchanged / 'research').mkdir(parents=True)
+        (unchanged / 'research' / 'SKILL.md').write_text(skill, encoding='utf-8', newline='')
+        for root in (self.root / 'missing', unchanged):
+            with self.subTest(root=root.name), self.assertRaisesRegex(ValueError, 'Cannot verify'):
+                runner.adopt(path, runner.load(path), root)
+        self.assertFalse(json.loads((path / 'learning.json').read_text(encoding='utf-8'))['applied'])
+        runner.adopt(path, runner.load(path), src)
+        self.assertTrue(json.loads((path / 'learning.json').read_text(encoding='utf-8'))['applied'])
 
     def test_codex_adapter_takes_correction_ids_from_the_start_message(self):
         sys.path.insert(0, str(ROOT / 'tests'))
