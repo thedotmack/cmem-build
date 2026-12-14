@@ -27,6 +27,7 @@ class Health(BaseHTTPRequestHandler):
         pass
 
 
+ORIGINAL = dict(os.environ)  # for opt-in live tests against the real Claude-Mem
 SERVER = ThreadingHTTPServer(('127.0.0.1', 0), Health)
 threading.Thread(target=SERVER.serve_forever, daemon=True).start()
 URL = f'http://127.0.0.1:{SERVER.server_address[1]}'

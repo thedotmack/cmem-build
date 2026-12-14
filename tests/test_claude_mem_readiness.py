@@ -9,6 +9,9 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import sqlite3
+
+from fake_codex import fake_codex
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'skills/cmem-build/scripts/cmem_build.py'
@@ -94,36 +97,81 @@ class ReadinessTest(unittest.TestCase):
             ready = runner.check_claude_mem('command', self.root, runner.command(os.environ['CMEM_BUILD_CLAUDE_MEM_PROBE']))
         self.assertEqual(ready['timeline'], 'empty-project')
 
-    def codex_home(self, *, subagent=True, trusted=True, features=True):
+    def codex_home(self, *, observation=True, features=True):
         home = self.root / 'codex'; home.mkdir(exist_ok=True)
-        cm = launcher(self.root / 'claude-mem')
         other = {'hooks': [{'type': 'command', 'command': 'notify.sh || true'}]}
-        hooks = {'SessionStart': [other, {'hooks': [{'type': 'command', 'command': f"'{cm}' hook codex context"}]}]}
-        if subagent:
-            hooks['SubagentStart'] = [{'hooks': [{'type': 'command', 'command': f"'{cm}' hook codex subagent-context"}]}]
+        cm = "'/home/u/.local/bin/claude-mem'"
+        hooks = {'SessionStart': [other, {'hooks': [{'type': 'command', 'command': f'{cm} hook codex context'}]}],
+                 'UserPromptSubmit': [{'hooks': [{'type': 'command', 'command': f'{cm} hook codex session-init'}]}]}
+        if observation:
+            hooks['PostToolUse'] = [{'hooks': [{'type': 'command', 'command': f'{cm} hook codex observation'}]}]
         (home / 'hooks.json').write_text(json.dumps({'hooks': hooks}))
-        config = '[features]\nhooks = true\n\n' if features else ''
-        if trusted:
-            config += f'[hooks.state."{home / "hooks.json"}:session_start:1:0"]\ntrusted_hash = "sha256:x"\n\n'
-            config += f'[hooks.state."{home / "hooks.json"}:subagent_start:0:0"]\ntrusted_hash = "sha256:y"\n'
-        (home / 'config.toml').write_text(config)
+        (home / 'config.toml').write_text('[features]\nhooks = true\n' if features else '')
         return home
 
-    def test_codex_host_needs_registered_trusted_context_hooks(self):
-        cases = [({}, None), ({'subagent': False}, 'SubagentStart'), ({'trusted': False}, 'not trusted'),
+    def claude_mem_data(self):
+        data = self.root / 'claude-mem'; data.mkdir(exist_ok=True)
+        (data / 'claude-mem.db').unlink(missing_ok=True)
+        db = sqlite3.connect(data / 'claude-mem.db')
+        with db:
+            db.executescript('''
+                CREATE TABLE user_prompts (id INTEGER PRIMARY KEY, content_session_id TEXT, prompt_text TEXT);
+                CREATE TABLE sdk_sessions (id INTEGER PRIMARY KEY, content_session_id TEXT, memory_session_id TEXT, project TEXT);
+                CREATE TABLE observations (id INTEGER PRIMARY KEY, memory_session_id TEXT, project TEXT);
+                CREATE TABLE tool_uses (id INTEGER PRIMARY KEY, content_session_id TEXT, project TEXT);
+                CREATE TABLE session_summaries (id INTEGER PRIMARY KEY, memory_session_id TEXT, project TEXT);
+                INSERT INTO session_summaries (id, memory_session_id, project) VALUES (1, 'old', 'proj'), (2, 'old', 'other');''')
+        db.close()
+        return data
+
+    def codex_check(self, probe='ok', **home):
+        env = {'CODEX_HOME': str(self.codex_home(**home)), 'CLAUDE_MEM_DATA_DIR': str(self.claude_mem_data()),
+               'FAKE_CLAUDE_MEM_DB': str(self.root / 'claude-mem' / 'claude-mem.db'), 'FAKE_CODEX_PROBE': probe,
+               'CMEM_BUILD_CLAUDE_MEM_WAIT': '0'}
+        with fake_codex(self.root, **env) as log:
+            try:
+                return runner.check_claude_mem('codex', self.root)
+            finally:
+                self.launches = [json.loads(line) for line in log.read_text().splitlines() if '"probe"' in line]
+
+    def test_codex_launches_get_the_timeline_and_record_observations(self):
+        ready = self.codex_check()
+        self.assertEqual([(x['role'], x['sandbox'], x['project'], x['timeline_row'], x['tool_events'], x['observations']) for x in ready['launches']],
+                         [('agent', 'workspace-write', 'proj', '#S1', 1, 1), ('reviewer', 'read-only', 'proj', '#S1', 1, 1)])
+        self.assertEqual(ready['timeline'], 'present')
+        # Each probe is a real adapter launch: codex exec with the stage agent's and the reviewer's sandbox.
+        sandboxes = [x['argv'][x['argv'].index('--sandbox') + 1] for x in self.launches]
+        self.assertEqual(sandboxes, ['workspace-write', 'read-only'])
+        self.assertTrue(all(x['argv'][0] == 'exec' or 'exec' in x['argv'] for x in self.launches))
+
+    def test_codex_check_fails_loudly(self):
+        cases = [({'probe': 'no-context'}, 'got no Claude-Mem timeline'), ({'probe': 'no-tool-events'}, 'no tool events'),
+                 ({'probe': 'foreign-row'}, 'from project other'), ({'observation': False}, 'hook codex observation'),
                  ({'features': False}, 'hooks = true')]
         for options, problem in cases:
-            with self.subTest(options=options), patch.dict(os.environ, {'CODEX_HOME': str(self.codex_home(**options))}):
-                if problem is None:
-                    self.assertEqual(runner.check_claude_mem('codex', self.root)['timeline'], 'present')
-                else:
-                    with self.assertRaisesRegex(runner.ClaudeMemNotReady, problem):
-                        runner.check_claude_mem('codex', self.root)
+            with self.subTest(options=options):
+                with self.assertRaisesRegex(runner.ClaudeMemNotReady, problem):
+                    self.codex_check(**options)
+
+    def test_codex_check_accepts_a_new_project_with_no_timeline_rows(self):
+        self.assertEqual(self.codex_check('empty-project')['timeline'], 'empty-project')
 
     def test_codex_host_without_hooks_file(self):
         with patch.dict(os.environ, {'CODEX_HOME': str(self.root / 'nowhere')}):
             with self.assertRaisesRegex(runner.ClaudeMemNotReady, 'npx claude-mem install --ide codex-cli'):
                 runner.check_claude_mem('codex', self.root)
+
+    @unittest.skipUnless(os.environ.get('CMEM_BUILD_LIVE_CLAUDE_MEM') == '1', 'live check: set CMEM_BUILD_LIVE_CLAUDE_MEM=1')
+    def test_live_codex_launches_run_claude_mem(self):
+        # Uses this machine's real Codex login, hooks and Claude-Mem worker; spends two short Codex sessions.
+        live = {k: os.environ[k] for k in ('CMEM_BUILD_LIVE_PATH',) if k in os.environ}
+        env = {k: v for k, v in claude_mem_fixture.ORIGINAL.items()}
+        with patch.dict(os.environ, env, clear=True):
+            if live: os.environ['PATH'] = live['CMEM_BUILD_LIVE_PATH']
+            ready = runner.check_claude_mem('codex', ROOT)
+        print(json.dumps(ready))
+        self.assertEqual([x['role'] for x in ready['launches']], ['agent', 'reviewer'])
+        self.assertTrue(all(x['tool_events'] >= 1 for x in ready['launches']))
 
     def test_claude_code_host_needs_the_enabled_plugin(self):
         config = self.root / 'claude'; config.mkdir()

@@ -63,12 +63,38 @@ def review_receipt(mode, payload):
             "message": "", "assessments": assessments}
 
 
+def probe(args, prompt):
+    """Answer a Claude-Mem readiness probe and record what Claude-Mem's hooks would, in a fixture database."""
+    import re
+    import sqlite3
+    mode = os.environ.get("FAKE_CODEX_PROBE", "ok")
+    token = re.search(r"cmem-build-probe-[0-9a-f]+", prompt).group(0)
+    with open(Path(__file__).parent / "invocations.jsonl", "a", encoding="utf-8") as log:
+        print(json.dumps({"mode": "probe", "argv": args}), file=log)
+    answer = {"context": "no" if mode == "no-context" else "yes", "project": "fixture",
+              "first_row_id": {"foreign-row": "#S2", "empty-project": ""}.get(mode, "#S1"), "first_row_title": "Fixture session"}
+    if mode == "no-context":
+        answer.update(project="", first_row_id="", first_row_title="")
+    db = sqlite3.connect(os.environ["FAKE_CLAUDE_MEM_DB"])
+    with db:
+        db.execute("INSERT INTO user_prompts (content_session_id, prompt_text) VALUES (?, ?)", (token, prompt))
+        db.execute("INSERT INTO sdk_sessions (content_session_id, memory_session_id, project) VALUES (?, ?, 'proj')", (token, "m-" + token))
+        if mode != "no-tool-events":
+            db.execute("INSERT INTO tool_uses (content_session_id, project) VALUES (?, 'proj')", (token,))
+            db.execute("INSERT INTO observations (memory_session_id, project) VALUES (?, 'proj')", ("m-" + token,))
+    db.close()
+    output = Path(args[args.index("--output-last-message") + 1])
+    output.write_text(json.dumps(answer), encoding="utf-8")
+
+
 def main():
     args = sys.argv[1:]
     directory = Path(__file__).parent
     schema = Path(args[args.index("--output-schema") + 1])
     fields = json.loads(schema.read_text(encoding="utf-8"))["properties"]
     prompt = sys.stdin.read()
+    if "first_row_id" in fields:
+        return probe(args, prompt)
     payload = {} if "status" in fields else json.loads(prompt.rstrip("\n").rsplit("\n", 1)[-1])
     mode = payload.get("type", "agent")
     invocation = {"mode": mode, "argv": args}

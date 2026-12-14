@@ -13,11 +13,12 @@ import queue
 import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
-from time import monotonic
+from time import monotonic, sleep
 import urllib.request
 import uuid
 import difflib
@@ -225,8 +226,8 @@ def init(request, intent, cwd, endpoint, home=DEFAULT_HOME, previous_run=None):
 
 
 CLAUDE_MEM_HOSTS = ('codex', 'claude-code', 'command')
-# Claude-Mem's own Codex hooks that put a timeline into a root thread and into a fresh subagent.
-CODEX_CONTEXT_HOOKS = (('SessionStart', 'session_start', 'context'), ('SubagentStart', 'subagent_start', 'subagent-context'))
+CODEX_HOOKS = ('context', 'session-init', 'observation')  # Claude-Mem's Codex hooks: timeline in, session and observations out
+ADAPTER = Path(__file__).resolve().with_name('codex_adapter.py')
 
 
 class ClaudeMemNotReady(RuntimeError):
@@ -266,11 +267,11 @@ def check_claude_mem_worker(host, timeout=5):
     return url, health.get('version')
 
 
-def codex_hook_launcher(host):
-    """Return Claude-Mem's launcher from Codex's hooks.json once its context hooks are registered and trusted."""
+def codex_hooks_configured(host):
+    """Check that Codex is set up to run Claude-Mem's hooks: the timeline in, observations out."""
     home = Path(os.environ.get('CODEX_HOME') or Path.home()/'.codex').expanduser()
     hooks_path = home/'hooks.json'
-    install = 'run `npx claude-mem install --ide codex-cli`, then trust its hooks once in interactive Codex with /hooks.'
+    install = 'run `npx claude-mem install --ide codex-cli`.'
     try:
         hooks = read_json(hooks_path)['hooks']
         if not isinstance(hooks, dict): raise ValueError('hooks is not an object')
@@ -283,27 +284,71 @@ def codex_hook_launcher(host):
     features = re.search(r'(?ms)^\[features\][^\[]*', config)
     if not features or not re.search(r'(?m)^hooks\s*=\s*true\b', features.group(0)):
         raise not_ready(host, f'Codex hooks are not enabled in {home/"config.toml"} ([features] hooks = true).', install)
-    launcher = None
-    for event_name, state_name, action in CODEX_CONTEXT_HOOKS:
-        found = None
-        for g, group in enumerate(hooks.get(event_name) or []):
-            for h, hook in enumerate((group.get('hooks') or []) if isinstance(group, dict) else []):
-                try:
-                    words = shlex.split(hook.get('command', '')) if isinstance(hook, dict) else []
-                except ValueError:
-                    continue
-                if len(words) >= 4 and words[-3:] == ['hook', 'codex', action]:
-                    found = (g, h, words[0])
-        if found is None:
-            raise not_ready(host, f'{hooks_path} has no Claude-Mem {event_name} hook (`claude-mem hook codex {action}`), '
-                            'so stage agents would start without a timeline.', install)
-        key = f'[hooks.state."{hooks_path}:{state_name}:{found[0]}:{found[1]}"]'
-        section = config.partition(key)[2].split('\n[', 1)[0]
-        if key not in config or 'trusted_hash' not in section:
-            raise not_ready(host, f'the Claude-Mem {event_name} hook is registered but not trusted, so `codex exec` skips it.',
-                            'open interactive Codex once, run /hooks and trust the claude-mem hooks.')
-        launcher = found[2]
-    return launcher
+    commands = [h.get('command', '') for groups in hooks.values() if isinstance(groups, list) for g in groups if isinstance(g, dict)
+                for h in (g.get('hooks') or []) if isinstance(h, dict) and isinstance(h.get('command'), str)]
+    for action in CODEX_HOOKS:
+        if not any(re.search(rf'\bhook\s+codex\s+{action}\b', c) for c in commands):
+            raise not_ready(host, f'{hooks_path} has no `claude-mem hook codex {action}` hook.', install)
+
+
+def claude_mem_db(host):
+    db = Path(os.environ.get('CLAUDE_MEM_DATA_DIR') or Path.home()/'.claude-mem').expanduser()/'claude-mem.db'
+    if not db.is_file():
+        raise not_ready(host, f'{db} does not exist, so observations cannot be confirmed.', 'run `npx claude-mem doctor`.')
+    return db
+
+
+def launch_probe(host, cwd, timeout):
+    """Start Codex exactly as the bundled adapter starts stage agents and reviewers, and collect the probe answers."""
+    args = [sys.executable, str(ADAPTER), 'probe']
+    try:
+        p = subprocess.run(args, input='{}\n', cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        launches = json.loads(p.stdout.strip().splitlines()[-1])['launches'] if p.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError, IndexError, KeyError, TypeError) as err:
+        raise not_ready(host, f'the Codex probe launch failed ({err}).', 'check `codex login` and run the probe again.') from err
+    if launches is None:
+        raise not_ready(host, f'the Codex probe launch exited {p.returncode} ({p.stderr.strip()[-300:]}).', 'check `codex login`.')
+    return launches
+
+
+def verify_launch(host, db, launch, wait):
+    """Confirm one probe launch got the timeline and that Claude-Mem recorded its session and observations."""
+    role, answer = launch['role'], launch['answer']
+    if answer.get('context') != 'yes':
+        raise not_ready(host, f'the {role} launch (codex exec, as CMEM Build starts it) got no Claude-Mem timeline.',
+                        'make sure Codex runs `claude-mem hook codex context` at session start (trust the hooks once with /hooks).')
+    row_id = (answer.get('first_row_id') or '').strip()
+    m = re.fullmatch(r'#?(S?)(\d+)', row_id)
+    if row_id and not m:
+        raise not_ready(host, f'the {role} launch reported an unrecognized timeline row id {row_id!r}.', 'run the probe again.')
+    deadline = monotonic() + wait
+    while True:
+        c = sqlite3.connect(f'file:{db}?mode=ro', uri=True)
+        try:
+            session = c.execute('SELECT s.memory_session_id, s.project, u.content_session_id FROM user_prompts u JOIN sdk_sessions s '
+                                'ON s.content_session_id = u.content_session_id WHERE u.prompt_text LIKE ? LIMIT 1',
+                                ('%'+launch['token']+'%',)).fetchone()
+            # Every tool call reaches Claude-Mem through its observation hook; the observer then distills only what it finds notable.
+            tool_events = c.execute('SELECT COUNT(*) FROM tool_uses WHERE content_session_id = ?', (session[2],)).fetchone()[0] if session else 0
+            observations = c.execute('SELECT COUNT(*) FROM observations WHERE memory_session_id = ?',
+                                     (session[0],)).fetchone()[0] if session and session[0] else 0
+            owner = c.execute(f"SELECT project FROM {'session_summaries' if m.group(1) else 'observations'} WHERE id = ?",
+                              (int(m.group(2)),)).fetchone() if m else None
+        finally:
+            c.close()
+        if session and tool_events and (owner or not m):
+            break
+        if monotonic() > deadline:
+            missing = ('no session' if not session else 'no tool events' if not tool_events else f'no timeline row {row_id}')
+            raise not_ready(host, f'Claude-Mem recorded {missing} for the {role} launch in {db} within {wait}s.',
+                            'make sure Codex runs `claude-mem hook codex session-init` and `observation`, and check `npx claude-mem doctor`.')
+        sleep(5)
+    # A worktree's timeline also shows its parent project's rows (project 'repo/worktree' reads 'repo').
+    if owner and owner[0] != session[1] and not session[1].startswith(owner[0] + '/'):
+        raise not_ready(host, f'the {role} launch quoted timeline row {row_id} from project {owner[0]}, not {session[1]}.',
+                        'run the probe again from the project directory.')
+    return {'role': role, 'sandbox': 'read-only' if launch.get('readonly') else 'workspace-write', 'project': session[1],
+            'timeline_row': row_id or None, 'tool_events': tool_events, 'observations': observations}
 
 
 def claude_code_launcher(host):
@@ -353,7 +398,12 @@ def check_claude_mem(host, cwd, probe=None):
     if host == 'command':
         context = probe_timeline(host, probe, cwd)
     elif host == 'codex':
-        context = probe_timeline(host, [codex_hook_launcher(host), 'hook', 'codex', 'context'], cwd, {'CLAUDE_MEM_CODEX_HOOK': '1'})
+        codex_hooks_configured(host)
+        db = claude_mem_db(host)
+        wait = int(os.environ.get('CMEM_BUILD_CLAUDE_MEM_WAIT') or 300)
+        launches = [verify_launch(host, db, x, wait) for x in launch_probe(host, cwd, int(os.environ.get('CMEM_BUILD_CLAUDE_MEM_PROBE_TIMEOUT') or 900))]
+        return {'host': host, 'worker_url': url, 'worker_version': version, 'launches': launches,
+                'timeline': 'present' if all(x['timeline_row'] for x in launches) else 'empty-project'}
     else:
         context = probe_timeline(host, [claude_code_launcher(host), 'hook', 'claude-code', 'context'], cwd)
     return {'host': host, 'worker_url': url, 'worker_version': version, 'context_sha256': digest(context),
