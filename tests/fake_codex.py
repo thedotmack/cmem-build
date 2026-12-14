@@ -93,7 +93,7 @@ def main():
         ]}
         if os.environ.get("FAKE_CODEX_ACK_STEERING"):
             # Acknowledge every correction the prompt carried, plus an ID the prompt never showed.
-            context = prompt.split("\n# Current build context\n", 1)[1]
+            context = prompt.rsplit("\n# Current build context\n", 1)[1]
             carried = [s["id"] for s in json.JSONDecoder().raw_decode(context)[0]["steering"]]
             result["steering_applied"] = carried + ["never-delivered"]
             invocation["carried"] = carried

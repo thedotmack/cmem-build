@@ -451,7 +451,8 @@ def prepare(path,state):
     ref=event(state,'dispatch',stage=stage,attempt=attempt,prompt=str(p.relative_to(path)),prompt_sha256=digest(prompt),skill_sha256=state['skills'][stage],intent_version=state['intent_versions'][-1]['version'],steering=delivered)
     state['inflight']=ref
     save(path,state)
-    return {'type':'start','run_id':state['run_id'],'stage':stage,'attempt':attempt,'dispatch_id':ref,'cwd':state['cwd'],'prompt':prompt}
+    return {'type':'start','run_id':state['run_id'],'stage':stage,'attempt':attempt,'dispatch_id':ref,'cwd':state['cwd'],'prompt':prompt,
+            'steering_ids':delivered}
 
 
 def clean_text(value,field,limit=MAX_SUMMARY_CHARS,*,strip=True):
@@ -522,12 +523,16 @@ def steering_dispositions(state,obj,deferred=()):
 def record_result(path,state,obj,deferred=()):
     if state['pending'] or state['status']!='active' or not state.get('inflight'):
         raise ValueError('Result needs an active dispatch and no pending review.')
-    outstanding=[iv for iv,applied,live in steering_dispositions(state,obj,deferred) if live and not applied]
+    # Open corrections for this stage: live ones it did not apply, and ones its prompt carried that it did not acknowledge.
+    stage_now=current_stage(state)
+    outstanding=[(iv,live) for iv,applied,live in steering_dispositions(state,obj,deferred)
+                 if not applied and (live or iv['stage']==stage_now)]
     if outstanding and obj.get('status')=='complete':
-        # A correction the agent did not apply is carried into the next attempt of this stage.
+        # The stage stays open: the receipt cannot be accepted until each correction is acknowledged.
         obj=dict(obj,status='continue')
         summary=clean_text(obj.get('summary'),'summary',strip=False)
-        notice='\nLive correction remains to be addressed at the next safe checkpoint.'
+        notice=('\nLive correction remains to be addressed at the next safe checkpoint.' if any(live for _,live in outstanding)
+                else '\nA steering correction remains unacknowledged; it goes to the next attempt.')
         if len(summary)+len(notice)<=MAX_SUMMARY_CHARS:
             obj['summary']=summary+notice
     stage=current_stage(state)
@@ -963,6 +968,8 @@ def adopt(path,state,skill_root):
     if target.is_symlink() or target.parent.is_symlink(): raise ValueError('Refusing symlink target.')
     before = read_hashed_text(target, state)
     pending = record.get('adoption_pending')
+    if isinstance(pending, dict) and pending.get('target') != str(target):
+        raise ValueError(f"An adoption into {pending.get('target')} is unfinished. Rerun apply with that skill root.")
     # A previous apply wrote this exact revision to this target but failed before saving the run.
     resumed = (isinstance(pending, dict) and pending.get('target') == str(target)
                and digest(read_exact_text(target)) == record['new_sha256'])  # exact bytes: the runner wrote them
