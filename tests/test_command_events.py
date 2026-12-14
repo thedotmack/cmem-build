@@ -149,6 +149,17 @@ class CommandEventTest(unittest.TestCase):
         self.assertEqual(by_id[finding['evidence'][0]]['ref'], 'codex:thread:child')
         self.assertFalse(any(e.get('ref') == 'codex:thread:helper-repeat' for e in rows))
 
+    def test_failed_negated_assertions_each_reach_live_review(self):
+        modes, rows = self.run_with_budget([
+            ('directory', '/bin/bash -lc "! test -d ."', 1),
+            ('content', '/bin/bash -lc "! grep -q CMEM README.md"', 1),
+        ], budget=2)
+        self.assertEqual(modes, ['agent', 'live', 'live', 'stage'])
+        by_id = {row['id']: row for row in rows}
+        reviewed = [by_id[e['source']] for e in rows if e.get('review_type') == 'live']
+        self.assertEqual([(e['checkpoint_kind'], by_id[e['evidence'][0]]['ref']) for e in reviewed],
+                         [('finding', 'codex:thread:directory'), ('finding', 'codex:thread:content')])
+
     def test_retried_finding_preserves_evidence_and_live_budget(self):
         modes, rows = self.run_with_budget([
             ('first', 'make check', 2),

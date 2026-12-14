@@ -59,7 +59,7 @@ EXIT_ONE_OBSERVATIONS = {'grep', 'rg', 'egrep', 'fgrep', 'diff', 'test', '['}
 def command_argv(command):
     """Return the arguments when the exit belongs to a simple command."""
     if isinstance(command, str):
-        if not SIMPLE_COMMAND.fullmatch(command):
+        if re.match(r'[ \t]*!(?=[ \t]|\Z)', command) or not SIMPLE_COMMAND.fullmatch(command):
             return None
         start = 0
         while assignment := ENV_ASSIGNMENT.match(command, start):
