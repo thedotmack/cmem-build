@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -119,6 +120,44 @@ class RuntimeTest(unittest.TestCase):
         b.prepare(self.path,s)
         with self.assertRaisesRegex(ValueError,'previous dispatch'):b.prepare(self.path,s)
         with self.assertRaisesRegex(ValueError,'needs evidence'):b.record_result(self.path,s,{'status':'complete','summary':'no evidence','evidence':[]})
+
+    def test_queued_receipt_survives_slow_live_reviews(self):
+        state = self.start('research')
+        events = [{'type': 'event', 'kind': 'checkpoint', 'summary': summary} for summary in ('First', 'Second')]
+        events.append({'type': 'result', 'status': 'complete', 'summary': 'Done', 'evidence': [
+            {'kind': 'document', 'ref': 'fixture', 'description': 'Report'}]})
+        elapsed = 0
+
+        def review(command, payload, cwd, timeout):
+            nonlocal elapsed
+            if payload['type'] == 'live':
+                elapsed += 950
+                return {'decision': 'observe', 'reason': 'Continue.'}
+            return self.review(state)
+
+        # Run the stdout reader to completion first so all lines arrive at time zero.
+        with (patch.object(b.subprocess, 'Popen') as popen,
+              patch.object(b.threading.Thread, 'start', b.threading.Thread.run),
+              patch.object(b, 'monotonic', side_effect=lambda: elapsed),
+              patch.object(b, 'invoke', side_effect=review)):
+            proc = popen.return_value
+            proc.stdin = io.StringIO()
+            proc.stdout = io.StringIO(''.join(json.dumps(event) + '\n' for event in events))
+            proc.wait.return_value = 0
+            b.run_agent(self.path, state, ['agent'], ['reviewer'], 1800, 1200, 2)
+        self.assertEqual(elapsed, 1900)
+        saved = b.load(self.path)
+        self.assertEqual(saved['status'], 'endpoint-reached')
+        self.assertIsNone(saved['inflight'])
+
+    def test_agent_without_receipt_still_times_out(self):
+        state = self.start()
+        agent = [sys.executable, '-c', 'import time; time.sleep(5)']
+        with self.assertRaisesRegex(TimeoutError, 'Stage adapter timed out'):
+            b.run_agent(self.path, state, agent, ['reviewer'], 0.05, 1200, 2)
+        saved = b.load(self.path)
+        self.assertIsNotNone(saved['inflight'])
+        self.assertFalse(saved['results'])
     def test_intent_revision_retains_history(self):
         s=self.start();old=b.intents(s)[0]['id'];self.intent.write_text('- Deliver the requested artifact.\n- Verify the new behavior.\n')
         b.revise_intent(self.path,s,self.intent,'Human changed second intention')

@@ -21,7 +21,7 @@ python3 "$RUNNER" run "$RUN" --agent "python3 '$ADAPTER' agent" --reviewer "pyth
 python3 "$RUNNER" status "$RUN"
 ```
 
-Each reviewer invocation has a 1200-second timeout. Set `CMEM_BUILD_REVIEW_TIMEOUT` to change the default, or pass `--review-timeout SECONDS` to `run` or `learn` to override it for that command.
+Each reviewer invocation has a 1200-second timeout. Set `CMEM_BUILD_REVIEW_TIMEOUT` to change the default, or pass `--review-timeout SECONDS` to `run` or `learn` to override it for that command. The agent’s `--timeout` runs during live reviews. A receipt queued by that deadline remains eligible for stage review.
 
 Endpoint choices: `research`, `make-plan`, `do`, `babysit`, `release`, `childhood`. Start with the agreed idea and Intent Spec; the six execution stages run in order, with proportional discovery and reuse of prior evidence. The runner does not force a user into a new human approval step if the endpoint is clear.
 
@@ -46,7 +46,7 @@ The runner starts a separate reviewer process for each invocation. The reviewer 
 
 Each assessment includes `intent_id`, `status`, `evidence_ids`, and `reason`. The payload’s `valid_evidence_ids` lists all evidence events, including those older than the recent history window. Use only these IDs in assessments. Every status except `unverified` requires at least one. The payload’s `allowed_statuses` includes `unverified`, `planned`, `partial`, and `contradicted` during research and make-plan. Later stages also allow `verified` when actual execution evidence supports the intent. To `accept` a stage, assess every current intent and confirm the agent returned a complete receipt. The runner checks the references. The reviewer judges whether the cited evidence establishes the intent.
 
-If a stage or learning reviewer exits successfully with an invalid answer, including invalid UTF-8 or excessively nested JSON, the runner sends the same review context once more with the validation error. A second invalid answer records a `review-rejected` event and exits with an error and a retry command. For a pending stage, repeat the original `run` command to review the saved receipt before dispatching more work. For learning, use `learn RUN --reviewer '<reviewer command>'` to finish the review against the saved terminal outcome.
+If a stage or learning reviewer exits successfully with an invalid answer, including invalid UTF-8, unpaired surrogates in review text, or excessively nested JSON, the runner sends the same review context once more with the validation error. A second invalid answer records a `review-rejected` event and exits with an error and a retry command. For a pending stage, repeat the original `run` command to review the saved receipt before dispatching more work. For learning, use `learn RUN --reviewer '<reviewer command>'` to finish the review against the saved terminal outcome.
 
 Live calls are bounded (default three per attempt) and deduplicate identical material checkpoints; remaining checkpoints are kept for the final review. No polling of product state. An unavailable reviewer is a coverage gap, not successful verification. Stage review is mandatory. An accepted Childhood result with unmet intentions leaves the run blocked, not done. `status` reports verified count, percent and individual dispositions, including contradictions and unverified items.
 

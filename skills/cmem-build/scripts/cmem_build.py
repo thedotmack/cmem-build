@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from time import monotonic
 import uuid
 import difflib
 
@@ -185,6 +186,10 @@ def prepare(path,state):
 def clean_text(value,field,limit=12000):
     if not isinstance(value,str) or not value.strip() or len(value)>limit:
         raise ValueError(f'{field} must be nonempty text (max {limit} characters).')
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError as err:
+        raise ValueError(f'{field} must be encodable as UTF-8.') from err
     return value.strip()
 
 
@@ -390,21 +395,19 @@ def run_agent(path,state,agent,reviewer,timeout,review_timeout,live_budget):
     start=prepare(path,state)
     proc=subprocess.Popen(agent,cwd=state['cwd'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=None,text=True,bufsize=1)
     lines=queue.Queue()
+    deadline=monotonic()+timeout
     def read_lines():
         try:
-            for line in proc.stdout: lines.put(line)
-        finally: lines.put(None)
+            for line in proc.stdout: lines.put((monotonic(),line))
+        finally: lines.put((monotonic(),None))
     threading.Thread(target=read_lines,daemon=True).start()
     result=None; checked=0; seen=set(); corrections=[]
-    import time
-    deadline=time.monotonic()+timeout
     try:
         proc.stdin.write(json.dumps(start)+'\n'); proc.stdin.flush()
         while True:
-            remaining=deadline-time.monotonic()
-            if remaining<=0: raise TimeoutError('Stage adapter timed out.')
-            try: line=lines.get(timeout=remaining)
+            try: received,line=lines.get(timeout=max(0,deadline-monotonic()))
             except queue.Empty: raise TimeoutError('Stage adapter timed out.') from None
+            if received>deadline: raise TimeoutError('Stage adapter timed out.')
             if line is None: break
             if len(line)>100000: raise ValueError('Adapter event exceeded maximum size.')
             obj=json.loads(line)
@@ -437,7 +440,7 @@ def run_agent(path,state,agent,reviewer,timeout,review_timeout,live_budget):
                     event(state,'steering-deferred',stage=current_stage(state),message=correction)
                 save(path,state)
         proc.stdin.close()
-        rc=proc.wait(timeout=max(1,deadline-time.monotonic()))
+        rc=proc.wait(timeout=max(1,deadline-monotonic()))
         if rc or result is None: raise RuntimeError(f'Agent exited {rc} without a successful receipt.')
         # A cooperative adapter must acknowledge steering; otherwise route it through the next attempt.
         if corrections and result.get('steering_applied') is not True and result.get('status')=='complete':

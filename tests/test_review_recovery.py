@@ -146,6 +146,7 @@ class ReviewRecoveryTest(unittest.TestCase):
     def test_malformed_answers_retry_once(self):
         for invalid, error in [
             *MALFORMED_OUTPUTS,
+            (answer({'decision': 'blocked', 'reason': '\ud800'}), 'review.reason must be encodable as UTF-8'),
             ({'stdout': '{'}, 'Expecting property name'),
             (answer([]), 'one JSON object'),
             (stage_answer(assessment([], 'planned', [])), 'intent_id'),
@@ -158,7 +159,9 @@ class ReviewRecoveryTest(unittest.TestCase):
                 self.assert_counts(dispatch=1, review=1, learning=1, review_rejected=0)
 
     def test_repeated_malformed_learning_output_records_rejection(self):
-        for invalid, error in MALFORMED_OUTPUTS:
+        surrogate = answer({'decision': 'unchanged', 'reason': '\udfff', 'evidence_ids': ['E00001'],
+                            'alternative': 'Limited sample.', 'next_test': 'Repeat the run.'})
+        for invalid, error in [*MALFORMED_OUTPUTS, (surrogate, 'learning.reason must be encodable as UTF-8')]:
             with self.subTest(error=error):
                 self.start()
                 self.script.with_suffix('.jsonl').unlink(missing_ok=True)
@@ -171,6 +174,7 @@ class ReviewRecoveryTest(unittest.TestCase):
                 self.assertIn(error, rejected['reason'])
                 self.assertIn(rejected['reason'], failure.stderr)
                 self.assertIsNone(state['learning'])
+                self.assertFalse((self.path / 'learning.json').exists())
 
     def test_reviewer_transport_failure_preserves_receipt_without_answer_retry(self):
         for invalid, error in [
