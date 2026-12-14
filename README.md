@@ -32,6 +32,6 @@ The test fixture exercises actual subprocess dispatch, checkpoint steering, evid
 
 ## Versioning and distribution
 
-`skills/` is the reusable source; `.claude-plugin/plugin.json` is the standalone manifest. The Claude-Mem plugin can vendor a reviewed version of this directory, keeping the `cmem-build` orchestrator and sibling skill files together. Do not ship machine-local run receipts. This bootstrap has not replaced the existing Claude-Mem plugin skills.
+`skills/` is the reusable source; `.claude-plugin/plugin.json` is the standalone manifest. The Claude-Mem plugin can vendor a reviewed version of `skills/` together with `prompt_intelligence/` as sibling directories, keeping the `cmem-build` orchestrator and sibling skill files together. The runner imports `prompt_intelligence` from beside `skills/` and fails to start without it. Do not ship machine-local run receipts. This bootstrap has not replaced the existing Claude-Mem plugin skills.
 
 Status: initial private bootstrap, not a public production release. Live steering depends on host support; the Codex adapter uses safe-checkpoint correction rather than in-flight interruption. The native Claude Code plugin has not been exercised on an authenticated Claude Code session in this bootstrap.

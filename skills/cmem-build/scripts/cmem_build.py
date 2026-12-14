@@ -403,10 +403,15 @@ def read_skill(path,name,state):
     return body
 
 
+def current_intent(state,s):
+    """A correction made under an earlier intent version is superseded by the human's revision (it stays in the ledger)."""
+    return s.get('intent_version',state['intent_versions'][-1]['version'])==state['intent_versions'][-1]['version']
+
+
 def outstanding_steering(state):
-    """Corrections no attempt has applied: every one for the current stage, plus the latest five from other stages."""
+    """Corrections no attempt has applied under the current intent: every one for the current stage, plus the latest five from other stages."""
     stage=current_stage(state)
-    pending=[{k:v for k,v in s.items() if k!='applied'} for s in state['steering'] if not s.get('applied')]
+    pending=[{k:v for k,v in s.items() if k!='applied'} for s in state['steering'] if not s.get('applied') and current_intent(state,s)]
     keep={s['id'] for s in pending if s['stage']==stage}|{s['id'] for s in [s for s in pending if s['stage']!=stage][-5:]}
     return [s for s in pending if s['id'] in keep]
 
@@ -516,7 +521,7 @@ def steering_dispositions(state,obj,deferred=()):
     live=live_interventions(state)
     live_ids={iv['id'] for iv in live}
     carried=set((find_event(state,state.get('inflight')) or {}).get('steering',[]))
-    prompted=[s for s in state['steering'] if s['id'] in carried and s['id'] not in live_ids and not s.get('applied')]
+    prompted=[s for s in state['steering'] if s['id'] in carried and s['id'] not in live_ids and not s.get('applied') and current_intent(state,s)]
     return [(s,acked(s),False) for s in prompted]+[(iv,iv['id'] not in deferred and acked(iv),True) for iv in live]
 
 
@@ -684,7 +689,7 @@ def apply_review(path,state,decision):
     iv=None
     if correction:
         iv=event(state,'intervention',stage=stage,review=ref,message=correction)
-        state['steering'].append({'id':iv,'stage':stage,'message':correction})
+        state['steering'].append({'id':iv,'stage':stage,'message':correction,'intent_version':state['intent_versions'][-1]['version']})
     if kind=='stage':
         state['results'].append({'stage':stage,'result':source['id'],'summary':source['summary'],'evidence':source['evidence'],'review':ref,'decision':choice,'artifact':source['artifact'],'intent_version':source['intent_version']})
         if choice=='accept':
