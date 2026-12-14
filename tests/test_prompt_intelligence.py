@@ -677,6 +677,37 @@ class RunnerLedgerTest(unittest.TestCase):
         self.assertEqual(runner.current_stage(runner.load(path)), 'make-plan')
         self.assertEqual(self.cli('prepare', str(path))['steering_ids'], [])
 
+    def test_receipt_crossing_a_live_correction_acknowledges_only_what_arrived(self):
+        reviewer = [sys.executable, str(ROOT / 'tests/fixture_adapter.py'), 'reviewer']
+        for mode, expected in (('ids', ['applied', 'next-attempt']), ('true', ['next-attempt', 'next-attempt'])):
+            with self.subTest(mode=mode):
+                path = runner.init(self.root / 'request.md', self.root / 'intent.md', self.root, 'do', self.root / ('home-' + mode))
+                state = runner.load(path); state['stage_index'] = runner.STAGES.index('do'); runner.save(path, state)
+                agent = [sys.executable, str(ROOT / 'tests/crossing_adapter.py'), mode]
+                with patch.object(runner, 'automated_review'):
+                    runner.run_agent(path, state, agent, reviewer, 30, 30, 3)
+                state = runner.load(path)
+                live = [e['id'] for e in state['events'] if e['kind'] == 'intervention']
+                self.assertEqual(len(live), 2)
+                final = {r['intervention_event']: r['delivery'] for r in pi.query(runner.ledger_path(path), type='intervention')}
+                self.assertEqual([final[i] for i in live], expected)
+                self.assertEqual(runner.find_event(state, state['pending']['ref'])['status'], 'continue')
+                self.assertIn(live[1], [s['id'] for s in runner.outstanding_steering(state)])
+
+    def test_failed_delivery_survives_a_reload(self):
+        path, _ = self.start()
+        self.cli('prepare', str(path))
+        iv, = self.live_corrections(path, 1)
+        state = runner.load(path)
+        runner.mark_undelivered(state, iv)  # what run_agent saves when the steer write fails
+        runner.save(path, state)
+        self.cli('finish', str(path), payload={'status': 'complete', 'summary': 'done', 'steering_applied': True,
+                                               'evidence': [{'kind': 'document', 'ref': 'r', 'description': 'd'}]})
+        state = runner.load(path)
+        self.assertEqual(runner.find_event(state, state['pending']['ref'])['status'], 'continue')
+        final = {r['intervention_event']: r['delivery'] for r in pi.query(runner.ledger_path(path), type='intervention')}
+        self.assertEqual(final[iv], 'next-attempt')
+
     def test_codex_adapter_takes_correction_ids_from_the_start_message(self):
         sys.path.insert(0, str(ROOT / 'tests'))
         from fake_codex import fake_codex

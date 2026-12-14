@@ -365,7 +365,13 @@ def live_interventions(state):
             and (find_event(state,e.get('review')) or {}).get('review_type')=='live']
 
 
-def steering_dispositions(state,obj,deferred=()):
+def mark_undelivered(state,iv):
+    """Persist a failed live delivery so a reloaded dispatch never counts the correction as applied."""
+    for s in state['steering']:
+        if s['id']==iv: s['undelivered']=True
+
+
+def steering_dispositions(state,obj,deferred=(),live_by_id=False):
     """Pair each correction of this attempt with whether the agent applied it and whether it is live.
 
     The attempt's corrections are the outstanding ones its prompt carried and the
@@ -373,7 +379,11 @@ def steering_dispositions(state,obj,deferred=()):
     applied every one of them, or a list of the intervention event IDs it applied.
     A host that held back or skipped any correction must list the IDs it applied.
     A live correction the runner could not deliver (deferred) is never applied.
+    With live_by_id (the adapter protocol), a live correction counts only when its
+    ID is listed, since a receipt can cross a correction still in transit; true
+    then covers only the corrections the prompt carried.
     """
+    deferred=set(deferred)|{s['id'] for s in state['steering'] if s.get('undelivered')}
     ack=obj.get('steering_applied')
     if ack is not None and ack is not True and ack is not False and not (isinstance(ack,list) and all(isinstance(x,str) for x in ack)):
         raise ValueError('steering_applied must be true, false or a list of intervention event IDs.')
@@ -391,15 +401,16 @@ def steering_dispositions(state,obj,deferred=()):
     else:
         carried=set()
     prompted=[s for s in state['steering'] if s['id'] in carried and s['id'] not in live_ids and not s.get('applied') and current_intent(state,s)]
-    return [(s,acked(s),False) for s in prompted]+[(iv,iv['id'] not in deferred and acked(iv),True) for iv in live]
+    def live_acked(iv): return isinstance(ack,list) and iv['id'] in ack if live_by_id else acked(iv)
+    return [(s,acked(s),False) for s in prompted]+[(iv,iv['id'] not in deferred and live_acked(iv),True) for iv in live]
 
 
-def record_result(path,state,obj,deferred=()):
+def record_result(path,state,obj,deferred=(),live_by_id=False):
     if state['pending'] or state['status']!='active' or not state.get('inflight'):
         raise ValueError('Result needs an active dispatch and no pending review.')
     # Open corrections for this stage: live ones it did not apply, and ones its prompt carried that it did not acknowledge.
     stage_now=current_stage(state)
-    outstanding=[(iv,live) for iv,applied,live in steering_dispositions(state,obj,deferred)
+    outstanding=[(iv,live) for iv,applied,live in steering_dispositions(state,obj,deferred,live_by_id)
                  if not applied and (live or iv['stage']==stage_now)]
     if outstanding and obj.get('status')=='complete':
         # The stage stays open: the receipt cannot be accepted until each correction is acknowledged.
@@ -431,7 +442,7 @@ def record_result(path,state,obj,deferred=()):
     # delivered and the agent acknowledged all steering; otherwise carried into the next attempt.
     # A correction carried in the prompt is recorded only once applied; it stays outstanding otherwise.
     applied_ids=set()
-    for iv,applied,live in steering_dispositions(state,obj,deferred):
+    for iv,applied,live in steering_dispositions(state,obj,deferred,live_by_id):
         if applied or live:
             ledger(path,state,'intervention',stage=iv['stage'],message=iv['message'],intervention_event=iv['id'],
                    delivery='applied' if applied else 'next-attempt')
@@ -700,7 +711,7 @@ def run_agent(path,state,agent,reviewer,timeout,review_timeout,live_budget):
                     event(state,'steering-sent',stage=current_stage(state),message=correction);delivery='sent'
                 except (BrokenPipeError,OSError):
                     event(state,'steering-deferred',stage=current_stage(state),message=correction);delivery='deferred'
-                    deferred.add(state['steering'][-1]['id'])
+                    deferred.add(state['steering'][-1]['id']); mark_undelivered(state,state['steering'][-1]['id'])
                 ledger(path,state,'intervention',stage=current_stage(state),message=correction,
                        intervention_event=state['steering'][-1]['id'],delivery=delivery)
                 save(path,state)
@@ -709,7 +720,7 @@ def run_agent(path,state,agent,reviewer,timeout,review_timeout,live_budget):
         rc=proc.wait(timeout=max(1,deadline-monotonic()))
         if rc or result is None: raise RuntimeError(f'Agent exited {rc} without a successful receipt.')
         # A cooperative adapter must acknowledge steering; record_result routes anything unapplied to the next attempt.
-        record_result(path,state,result,deferred)
+        record_result(path,state,result,deferred,live_by_id=True)
         automated_review(path,state,reviewer,review_timeout,'stage')
     finally:
         if proc.poll() is None:
