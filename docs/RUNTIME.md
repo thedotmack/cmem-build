@@ -69,6 +69,8 @@ The skill mirrors concise stage checkpoints and linked work products through nat
 
 ## Learning and skill releases
 
+For each release, set `[project].version` in `pyproject.toml` and `version` in `.claude-plugin/plugin.json` to the same value.
+
 One learning decision per terminal run, no automatic rewrite during execution. The reviewer can return `decision: unchanged|propose`, `reason`, `evidence_ids`, `alternative`, `next_test`, and for a proposal `skill` (an executed stage), `new_text` (entire revised SKILL.md). Proposals also name the behavior pattern, causal hypothesis and exact original instruction excerpt. The runner stores original/revised text, hashes and an exact diff in `learning.json` plus the event history. `graph RUN` exports evidence, intent and intervention links. Learning does not authorize publishing a change.
 
 Learning decisions must cite at least one relevant event ID from `history`. A blocked stage receipt or an intervention can support the decision.
