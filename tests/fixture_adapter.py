@@ -15,7 +15,10 @@ if sys.argv[1]=='scripted-reviewer':
         if 'delay' in response: time.sleep(response['delay'])
         if 'change_snapshot' in response:
             Path(response['change_snapshot']).write_text('changed during review')
-        print(response['stdout'])
+        if 'stdout_bytes' in response:
+            sys.stdout.buffer.write(bytes(response['stdout_bytes']))
+        else:
+            print(response['stdout'])
         sys.exit(response.get('exit',0))
     if x['type']=='learning':
         emit({'decision':'unchanged','reason':'Synthetic review.','alternative':'Limited sample.',

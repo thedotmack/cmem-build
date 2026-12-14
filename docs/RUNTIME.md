@@ -46,7 +46,7 @@ The runner starts a separate reviewer process for each invocation. The reviewer 
 
 Each assessment includes `intent_id`, `status`, `evidence_ids`, and `reason`. The payload’s `valid_evidence_ids` lists all evidence events, including those older than the recent history window. Use only these IDs in assessments. Every status except `unverified` requires at least one. The payload’s `allowed_statuses` includes `unverified`, `planned`, `partial`, and `contradicted` during research and make-plan. Later stages also allow `verified` when actual execution evidence supports the intent. To `accept` a stage, assess every current intent and confirm the agent returned a complete receipt. The runner checks the references. The reviewer judges whether the cited evidence establishes the intent.
 
-If a stage or learning reviewer returns an invalid answer, the runner sends the same review context once more with the validation error. A second invalid answer records a `review-rejected` event and exits with an error and a retry command. For a pending stage, repeat the original `run` command to review the saved receipt before dispatching more work. For learning, use `learn RUN --reviewer '<reviewer command>'` to finish the review against the saved terminal outcome.
+If a stage or learning reviewer exits successfully with an invalid answer, including invalid UTF-8 or excessively nested JSON, the runner sends the same review context once more with the validation error. A second invalid answer records a `review-rejected` event and exits with an error and a retry command. For a pending stage, repeat the original `run` command to review the saved receipt before dispatching more work. For learning, use `learn RUN --reviewer '<reviewer command>'` to finish the review against the saved terminal outcome.
 
 Live calls are bounded (default three per attempt) and deduplicate identical material checkpoints; remaining checkpoints are kept for the final review. No polling of product state. An unavailable reviewer is a coverage gap, not successful verification. Stage review is mandatory. An accepted Childhood result with unmet intentions leaves the run blocked, not done. `status` reports verified count, percent and individual dispositions, including contradictions and unverified items.
 
@@ -58,7 +58,7 @@ The skill mirrors concise stage checkpoints and linked work products through nat
 
 One learning decision per terminal run, no automatic rewrite during execution. The reviewer can return `decision: unchanged|propose`, `reason`, `evidence_ids`, `alternative`, `next_test`, and for a proposal `skill` (an executed stage), `new_text` (entire revised SKILL.md). Proposals also name the behavior pattern, causal hypothesis and exact original instruction excerpt. The runner stores original/revised text, hashes and an exact diff in `learning.json` plus the event history. `graph RUN` exports evidence, intent and intervention links. Learning does not authorize publishing a change.
 
-The Codex adapter asks learning reviewers to cite evidence events. The learning validator also accepts references to other events in the run, including interventions.
+Learning decisions must cite at least one relevant event ID from `history`. A blocked stage receipt or an intervention can support the decision.
 
 Inspect the proposal, then explicitly adopt it into a source checkout:
 

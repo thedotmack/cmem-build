@@ -341,9 +341,15 @@ def apply_review(path,state,decision):
 
 def invoke(command,payload,cwd,timeout):
     if not command: raise ValueError('An independent reviewer command is required.')
-    p=subprocess.run(command,input=json.dumps(payload,ensure_ascii=False)+'\n',cwd=cwd,text=True,capture_output=True,timeout=timeout)
-    if p.returncode: raise RuntimeError(f'Reviewer exited {p.returncode}; no review applied. {p.stderr[-500:]}')
-    answer=validate_answer(json.loads,p.stdout)
+    request=(json.dumps(payload,ensure_ascii=False)+'\n').encode('utf-8')
+    p=subprocess.run(command,input=request,cwd=cwd,capture_output=True,timeout=timeout)
+    if p.returncode:
+        diagnostic=p.stderr.decode('utf-8',errors='replace')[-500:]
+        raise RuntimeError(f'Reviewer exited {p.returncode}; no review applied. {diagnostic}')
+    try:
+        answer=json.loads(p.stdout.decode('utf-8'))
+    except (ValueError,RecursionError) as err:
+        raise InvalidReviewAnswer(str(err)) from err
     if not isinstance(answer,dict): raise InvalidReviewAnswer('Reviewer must return one JSON object.')
     return answer
 

@@ -87,18 +87,30 @@ class ReviewContractTest(unittest.TestCase):
 
     def test_legacy_review_payloads(self):
         history = [{'id': 'E00001', 'kind': 'evidence'}, {'id': 'E00002', 'kind': 'checkpoint'}]
-        for kind, stage in [('live', 'do'), ('stage', 'make-plan'), ('learning', None)]:
+        for kind, stage in [('live', 'do'), ('stage', 'make-plan')]:
             with self.subTest(kind=kind):
-                if kind == 'learning':
-                    payload = {'type': kind, 'history': history}
-                else:
-                    payload = {'type': kind, 'stage': stage, 'evidence_and_history': history}
+                payload = {'type': kind, 'stage': stage, 'evidence_and_history': history}
                 rules, prompt_data = capture_prompt(payload)
                 self.assertEqual(prompt_data['valid_evidence_ids'], ['E00001'])
-                self.assertIn('every evidence_ids field', rules)
-                if stage:
-                    expected = PLANNING_STATUSES | ({'verified'} if stage == 'do' else set())
-                    self.assertEqual(set(prompt_data['allowed_statuses']), expected)
+                self.assertIn('cite only IDs from valid_evidence_ids', rules)
+                expected = PLANNING_STATUSES | ({'verified'} if stage == 'do' else set())
+                self.assertEqual(set(prompt_data['allowed_statuses']), expected)
+
+    def test_learning_can_cite_blocked_receipt_without_evidence_events(self):
+        path, state = self.start_run()
+        runner.prepare(path, state)
+        receipt = runner.record_result(path, state, {'status': 'blocked', 'summary': 'Missing input.', 'evidence': []})
+        runner.apply_review(path, state, {'decision': 'blocked', 'reason': 'Input required.'})
+        rules, data = capture_prompt(runner.learning_payload(path, state))
+        self.assertFalse(any(event['kind'] == 'evidence' for event in data['history']))
+        self.assertIn(receipt, [event['id'] for event in data['history']])
+        self.assertIn('event ID from history', rules)
+        self.assertNotIn('valid_evidence_ids', rules)
+        self.assertNotIn('valid_evidence_ids', data)
+        runner.record_learning(path, state, {'decision': 'unchanged', 'reason': 'Input unavailable.',
+                                             'evidence_ids': [receipt], 'alternative': 'Input was overlooked.',
+                                             'next_test': 'Repeat with the input available.'})
+        self.assertEqual(runner.load(path)['learning']['evidence_ids'], [receipt])
 
     def test_explicit_empty_contract_overrides_history_and_stage_defaults(self):
         payload = {'type': 'live', 'stage': 'do', 'valid_evidence_ids': [], 'allowed_statuses': ['unverified'],

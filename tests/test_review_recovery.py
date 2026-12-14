@@ -10,6 +10,10 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER = ROOT / 'skills/cmem-build/scripts/cmem_build.py'
 ADAPTER = ROOT / 'tests/fixture_adapter.py'
+MALFORMED_OUTPUTS = [
+    ({'stdout_bytes': [255]}, 'utf-8'),
+    ({'stdout': '[' * 100_000 + '0' + ']' * 100_000}, 'recursion'),
+]
 
 
 def answer(data):
@@ -141,6 +145,7 @@ class ReviewRecoveryTest(unittest.TestCase):
 
     def test_malformed_answers_retry_once(self):
         for invalid, error in [
+            *MALFORMED_OUTPUTS,
             ({'stdout': '{'}, 'Expecting property name'),
             (answer([]), 'one JSON object'),
             (stage_answer(assessment([], 'planned', [])), 'intent_id'),
@@ -152,9 +157,24 @@ class ReviewRecoveryTest(unittest.TestCase):
                 self.assert_feedback(0, error)
                 self.assert_counts(dispatch=1, review=1, learning=1, review_rejected=0)
 
+    def test_repeated_malformed_learning_output_records_rejection(self):
+        for invalid, error in MALFORMED_OUTPUTS:
+            with self.subTest(error=error):
+                self.start()
+                self.script.with_suffix('.jsonl').unlink(missing_ok=True)
+                failure = self.run_build([None, invalid, invalid], success=False)
+                self.assert_feedback(1, error)
+                self.assertEqual(len(self.calls()), 3)
+                state = self.state()
+                rejected = state['events'][-1]
+                self.assertEqual((rejected['kind'], rejected['review_type']), ('review-rejected', 'learning'))
+                self.assertIn(error, rejected['reason'])
+                self.assertIn(rejected['reason'], failure.stderr)
+                self.assertIsNone(state['learning'])
+
     def test_reviewer_transport_failure_preserves_receipt_without_answer_retry(self):
         for invalid, error in [
-            ({'exit': 7, 'stdout': '{}'}, 'Reviewer exited 7'),
+            ({'exit': 7, 'stdout_bytes': [255]}, 'Reviewer exited 7'),
             ({'delay': 3, 'stdout': '{}'}, 'timed out'),
         ]:
             with self.subTest(error=error):
