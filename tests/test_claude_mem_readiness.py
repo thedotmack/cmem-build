@@ -90,7 +90,29 @@ class ReadinessTest(unittest.TestCase):
         self.assert_not_started(self.run_build({'CLAUDE_MEM_WORKER_URL': 'http://127.0.0.1:9'}), 'health check')
         self.assert_not_started(self.run_build({'FAKE_CLAUDE_MEM_PROBE': 'fail'}), 'worker unavailable')
         self.assert_not_started(self.run_build({'FAKE_CLAUDE_MEM_PROBE': 'unrelated'}), 'no Claude-Mem context')
+        self.assert_not_started(self.run_build({'FAKE_CLAUDE_MEM_PROBE': 'unavailable'}), 'no Claude-Mem context')
         self.assert_not_started(self.run_build({'CMEM_BUILD_CLAUDE_MEM_PROBE': ''}), 'needs a probe command')
+
+    def test_failed_check_leaves_pending_review_and_learning_uncalled(self):
+        self.start()
+        self.assertEqual(self.cli('prepare', str(self.path)).returncode, 0)
+        receipt = self.root / 'receipt.json'
+        receipt.write_text(json.dumps({'status': 'complete', 'summary': 'done', 'evidence': [{'kind': 'document', 'ref': 'r', 'description': 'd'}]}))
+        self.assertEqual(self.cli('finish', str(self.path), '--input', str(receipt)).returncode, 0)
+        script = self.root / 'reviews.json'; script.write_text(json.dumps([None]))
+        reviewer = json.dumps([sys.executable, str(FIXTURE), 'scripted-reviewer', str(script)])
+        down = {'CLAUDE_MEM_WORKER_URL': 'http://127.0.0.1:9'}
+        result = self.cli('run', str(self.path), '--agent', json.dumps([sys.executable, str(FIXTURE), 'agent']), '--reviewer', reviewer,
+                          '--timeout', '15', '--review-timeout', '15', env=down)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Claude-Mem is not ready', result.stderr)
+        self.assertFalse(script.with_suffix('.jsonl').exists())  # the reviewer was never called
+        state = runner.load(self.path)
+        self.assertEqual(state['pending']['type'], 'stage')
+        result = self.cli('learn', str(self.path), '--reviewer', reviewer, env=down)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Claude-Mem is not ready', result.stderr)
+        self.assertFalse(script.with_suffix('.jsonl').exists())
 
     def test_new_project_is_ready_with_an_empty_timeline(self):
         with patch.dict(os.environ, {'FAKE_CLAUDE_MEM_PROBE': 'empty'}):
@@ -117,10 +139,10 @@ class ReadinessTest(unittest.TestCase):
             db.executescript('''
                 CREATE TABLE user_prompts (id INTEGER PRIMARY KEY, content_session_id TEXT, prompt_text TEXT);
                 CREATE TABLE sdk_sessions (id INTEGER PRIMARY KEY, content_session_id TEXT, memory_session_id TEXT, project TEXT);
-                CREATE TABLE observations (id INTEGER PRIMARY KEY, memory_session_id TEXT, project TEXT);
+                CREATE TABLE observations (id INTEGER PRIMARY KEY, memory_session_id TEXT, project TEXT, created_at_epoch INTEGER);
                 CREATE TABLE tool_uses (id INTEGER PRIMARY KEY, content_session_id TEXT, project TEXT);
-                CREATE TABLE session_summaries (id INTEGER PRIMARY KEY, memory_session_id TEXT, project TEXT);
-                INSERT INTO session_summaries (id, memory_session_id, project) VALUES (1, 'old', 'proj'), (2, 'old', 'other');''')
+                CREATE TABLE session_summaries (id INTEGER PRIMARY KEY, memory_session_id TEXT, project TEXT, created_at_epoch INTEGER);
+                INSERT INTO session_summaries (id, memory_session_id, project, created_at_epoch) VALUES (1, 'old', 'proj', 1), (2, 'old', 'other', 1);''')
         db.close()
         return data
 
@@ -147,6 +169,7 @@ class ReadinessTest(unittest.TestCase):
     def test_codex_check_fails_loudly(self):
         cases = [({'probe': 'no-context'}, 'got no Claude-Mem timeline'), ({'probe': 'no-tool-events'}, 'no tool events'),
                  ({'probe': 'foreign-row'}, 'from project other'), ({'observation': False}, 'hook codex observation'),
+                 ({'probe': 'blank-row'}, 'already has memory'),
                  ({'features': False}, 'hooks = true')]
         for options, problem in cases:
             with self.subTest(options=options):

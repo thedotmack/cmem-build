@@ -28,12 +28,12 @@ EVIDENCE=obj(kind=S,ref=S,description=S)
 ASSESS=obj(intent_id=S,status=enum('unverified','planned','partial','verified','contradicted'),evidence_ids=arr(S),reason=S)
 RESULT=obj(status=enum('complete','continue','blocked'),summary=S,evidence=arr(EVIDENCE),artifact={'type':['string','null']},steering_applied=arr(S))
 LIVE=obj(decision=enum('observe','steer'),reason=S,message=S,assessments=arr(ASSESS))
-PROBE=obj(context=enum('yes','no'),project=S,first_row_id=S,first_row_title=S)
+PROBE=obj(context=enum('yes','no'),project=S,first_row_id=S)
 PROBE_PROMPT=('CMEM Build Claude-Mem readiness probe {token}. Do not change any files. Run pwd, then read the first lines of one '
               'file in the working directory (README if there is one) and note in one sentence what the project is. Then look at '
               'the Claude-Mem project memory (recent context or timeline) you were given at session start and report: context yes '
-              'or no, the project it names, the id of its first timeline row exactly as shown (for example #1234 or #S123), and '
-              'that row\'s title. If you were given no Claude-Mem context, answer context no with empty strings.')
+              'or no, the project it names, and the id of its first timeline row exactly as shown (for example #1234 or #S123). '
+              'If you were given no Claude-Mem context, answer context no with empty strings.')
 STAGE=obj(decision=enum('accept','revise','blocked'),reason=S,message=S,assessments=arr(ASSESS))
 LEARN=obj(decision=enum('unchanged','propose'),reason=S,evidence_ids=arr(S),alternative=S,next_test=S,skill=S,new_text=S,pattern=S,hypothesis=S,instruction_excerpt=S,prior_assessment=obj(status=enum('improved','regressed','inconclusive','not-comparable'),reason=S,evidence_ids=arr(S)),
           pillar_check={'anyOf': [obj(status=enum('pass'), reason=S), {'type': 'null'}]})

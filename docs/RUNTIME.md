@@ -73,7 +73,7 @@ Claude-Mem is required. It is already running in the host, records observations 
 
 ## Claude-Mem readiness
 
-Before `run` dispatches its first stage, and on every `prepare`, the runner checks that Claude-Mem is running under the agents it will start. Name the host with `--claude-mem-host` or `CMEM_BUILD_CLAUDE_MEM_HOST`. If no host is named or any check fails, the runner prints what is missing and how to fix it, exits with an error and starts no stage. It records a passing check as a `claude-mem-ready` event. It never stores timeline text and never sends observations to Claude-Mem. It doesn't change the host's setup.
+Before `run` starts any agent or reviewer, before `learn --reviewer`, and on every `prepare`, the runner checks that Claude-Mem is running under the agents it will start. Name the host with `--claude-mem-host` or `CMEM_BUILD_CLAUDE_MEM_HOST`. If no host is named or any check fails, the runner prints what is missing and how to fix it, exits with an error and starts no stage. It records a passing check as a `claude-mem-ready` event. It never stores timeline text and never sends observations to Claude-Mem. It doesn't change the host's setup.
 
 | Host | What the runner checks |
 | --- | --- |
@@ -81,11 +81,13 @@ Before `run` dispatches its first stage, and on every `prepare`, the runner chec
 | `claude-code` | The worker answers `/api/health`. The `claude-mem` plugin is enabled in Claude Code's `settings.json`, and `claude-mem hook claude-code context` returns a Claude-Mem context. |
 | `command` | The worker answers `/api/health`, and `--claude-mem-probe` (or `CMEM_BUILD_CLAUDE_MEM_PROBE`) gets the SessionStart request JSON on stdin and prints the context the host injects. Use this for any other host. |
 
+Only the `codex` check launches agents and proves the timeline reached them and that Claude-Mem recorded them. For `claude-code` and `command`, the event says `launch_verified: false`: the context hook answered with a timeline, but no launch was checked.
+
 The Codex probe uses the same `codex` on `PATH` as the adapter, so its sessions use your Codex login. It waits up to `CMEM_BUILD_CLAUDE_MEM_WAIT` seconds (default 300) for Claude-Mem to record each session. Claude-Mem's observer turns tool events into observations only when it finds them notable, so the check requires tool events and reports observations. A new project passes with `timeline: empty-project` until Claude-Mem has observed one session there.
 
 The worker address comes from `CLAUDE_MEM_WORKER_URL`, then the port in Claude-Mem's `worker.pid` or `CLAUDE_MEM_WORKER_PORT` setting under `CLAUDE_MEM_DATA_DIR`. To set up Codex, use Claude-Mem's normal installer, `npx claude-mem install --ide codex-cli`.
 
-To run the same Codex check as a test against this machine's real Claude-Mem: `CMEM_BUILD_LIVE_CLAUDE_MEM=1 python3 -m unittest tests.test_claude_mem_readiness -k live`.
+To run the same Codex check as a test against this machine's real Claude-Mem: `CMEM_BUILD_LIVE_CLAUDE_MEM=1 python3 -m unittest discover -s tests -p 'test_claude_mem_readiness.py' -k live`.
 
 ## Prompt Intelligence ledger
 

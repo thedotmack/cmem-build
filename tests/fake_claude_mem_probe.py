@@ -11,5 +11,5 @@ if mode == 'fail':
     sys.exit(1)
 context = {'timeline': 'Access Claude-Mem Rules + Tools: ~/.claude-mem/RULES-AND-TOOLS.md\n\n### Dec 14, 2026\nS1 Fixture session',
            'empty': '# claude-mem status\n\nThis project has no memory yet. This session will seed it.',
-           'unrelated': 'Some other hook output'}[mode]
+           'unrelated': 'Some other hook output', 'unavailable': 'Claude-Mem unavailable'}[mode]
 print(json.dumps({'hookSpecificOutput': {'hookEventName': 'SessionStart', 'additionalContext': context}}))

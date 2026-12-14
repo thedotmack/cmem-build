@@ -72,16 +72,17 @@ def probe(args, prompt):
     with open(Path(__file__).parent / "invocations.jsonl", "a", encoding="utf-8") as log:
         print(json.dumps({"mode": "probe", "argv": args}), file=log)
     answer = {"context": "no" if mode == "no-context" else "yes", "project": "fixture",
-              "first_row_id": {"foreign-row": "#S2", "empty-project": ""}.get(mode, "#S1"), "first_row_title": "Fixture session"}
+              "first_row_id": {"foreign-row": "#S2", "empty-project": "", "blank-row": ""}.get(mode, "#S1")}
     if mode == "no-context":
-        answer.update(project="", first_row_id="", first_row_title="")
+        answer.update(project="", first_row_id="")
     db = sqlite3.connect(os.environ["FAKE_CLAUDE_MEM_DB"])
     with db:
         db.execute("INSERT INTO user_prompts (content_session_id, prompt_text) VALUES (?, ?)", (token, prompt))
-        db.execute("INSERT INTO sdk_sessions (content_session_id, memory_session_id, project) VALUES (?, ?, 'proj')", (token, "m-" + token))
+        db.execute("INSERT INTO sdk_sessions (content_session_id, memory_session_id, project) VALUES (?, ?, ?)",
+                   (token, "m-" + token, "new" if mode == "empty-project" else "proj"))
         if mode != "no-tool-events":
             db.execute("INSERT INTO tool_uses (content_session_id, project) VALUES (?, 'proj')", (token,))
-            db.execute("INSERT INTO observations (memory_session_id, project) VALUES (?, 'proj')", ("m-" + token,))
+            db.execute("INSERT INTO observations (memory_session_id, project, created_at_epoch) VALUES (?, 'proj', 99999999999999)", ("m-" + token,))
     db.close()
     output = Path(args[args.index("--output-last-message") + 1])
     output.write_text(json.dumps(answer), encoding="utf-8")

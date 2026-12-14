@@ -105,6 +105,9 @@ class ReviewRecoveryTest(unittest.TestCase):
         self.assert_feedback(0, checkpoint)
         saved = self.state()
         rejected = saved['events'].pop()
+        # The run adds its own readiness check; compare everything else.
+        saved['events'] = [e for e in saved['events'] if e['kind'] != 'claude-mem-ready']
+        original['events'] = [e for e in original['events'] if e['kind'] != 'claude-mem-ready']
         self.assertEqual(saved, original)
         self.assertEqual(rejected['kind'], 'review-rejected')
         self.assertEqual(rejected['source'], receipt)
