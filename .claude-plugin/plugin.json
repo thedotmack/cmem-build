@@ -2,5 +2,10 @@
   "name": "cmem-build",
   "version": "0.4.1",
   "description": "Intent-driven, self-improving engineering workflow",
-  "author": {"name": "Claude-Mem"}
+  "author": {
+    "name": "Claude-Mem"
+  },
+  "skills": [
+    "./prompt_intelligence/skills/"
+  ]
 }

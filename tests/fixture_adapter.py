@@ -31,7 +31,8 @@ if sys.argv[1]=='agent':
         msg=json.loads(sys.stdin.readline())
         if msg.get('type')!='steer':raise SystemExit(2)
         assert 'actual artifact' in msg['message']
-    emit({'type':'result','status':'complete','summary':'Synthetic completed '+stage,'steering_applied':stage=='do','evidence':[{'kind':'test' if stage in ('do','babysit','release','childhood') else 'document','ref':'fixture:'+stage,'description':'Synthetic proof for '+stage}]})
+    applied=[msg['intervention_id']] if stage=='do' else False  # acknowledge by the ID the steer message carries
+    emit({'type':'result','status':'complete','summary':'Synthetic completed '+stage,'steering_applied':applied,'evidence':[{'kind':'test' if stage in ('do','babysit','release','childhood') else 'document','ref':'fixture:'+stage,'description':'Synthetic proof for '+stage}]})
 elif x['type']=='live':
     emit({'decision':'steer','reason':'Synthetic outcome drift','message':'Produce and independently test the actual artifact.','assessments':[]})
 elif x['type']=='stage':

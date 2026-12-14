@@ -14,9 +14,9 @@ Record what the audit checked, its findings and any correction with the change.
 
 ## Pillar 2 — Claude-Mem runs underneath
 
-- **Commitment** — Claude-Mem runs normally in the background as the engine. It records observations itself, carries context across sessions and supplies the stage skills that run with it. Every stage and subagent, especially Make Plan and Do, starts with Claude-Mem timelines in its context.
+- **Commitment** — Claude-Mem runs normally in the background as the engine. It records observations itself, carries session context across sessions and supplies the stage skills that run with it. Every stage and subagent, especially Make Plan and Do, starts with Claude-Mem timelines in its context. CMEM Build doesn't duplicate Claude-Mem's observations or session context. It owns and persists the Prompt Intelligence ledger, which Claude-Mem has no equivalent for: intentions, review verdicts, interventions, learning proposals and skill revisions with their outcomes.
 - **Why it matters** — Agents start with real history. They can use earlier decisions and observations when planning and carrying out the work.
-- **Rules out** — CMEM Build writing or pushing observations to Claude-Mem, implementing its own memory or cross-session handoff, or launching stage subagents without Claude-Mem context.
+- **Rules out** — CMEM Build writing or pushing observations to Claude-Mem, copying Claude-Mem's observations or session context into its own store or handoff, or launching stage subagents without Claude-Mem context.
 
 ## Open items
 
@@ -24,5 +24,6 @@ Record what the audit checked, its findings and any correction with the change.
 
 Resolved: the [build skill](skills/cmem-build/SKILL.md) now names Claude-Mem as the required engine running underneath and no longer uses `work_state_write` and `work_state_read` as a tracker. The [runtime guide](docs/RUNTIME.md) now says Claude-Mem is required and already running in the host, and that no other service is added.
 
-1. The runner carries `prior_results` and `steering` between attempts. The boundary between those within-run receipts and Claude-Mem’s cross-session memory needs clarification.
-2. Whether a fresh `codex exec` stage subagent starts with Claude-Mem timelines depends on the host’s installation.
+Resolved: `prior_results`, `steering`, reviews and assessments are the run's Prompt Intelligence ledger, and the [`prompt_intelligence` package](prompt_intelligence/README.md) persists that ledger across runs. None of it copies Claude-Mem's observations or session context.
+
+1. Whether a fresh `codex exec` stage subagent starts with Claude-Mem timelines depends on the host’s installation.

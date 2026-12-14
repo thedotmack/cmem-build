@@ -53,6 +53,9 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(len(s['results']),6)
         self.assertEqual(len(list((self.path/'artifacts').glob('*.md'))),6)
         self.assertEqual(sum(e['kind']=='steering-sent' for e in s['events']),1)
+        deliveries=[r['delivery'] for r in b.pi.query(b.ledger_path(self.path),type='intervention') if r.get('intervention_event')==next(e['id'] for e in s['events'] if e['kind']=='intervention' and e.get('review') and b.find_event(s,e['review'])['review_type']=='live')]
+        self.assertEqual(deliveries[0],'recorded');self.assertIn(deliveries[-1],('applied','next-attempt'))
+        self.assertEqual(b.load(self.path).get('ledger_outbox'),[])
         self.assertEqual(r['learning']['decision'],'propose');self.assertIn('Inspect the requested artifact',r['learning']['after'])
         self.assertFalse(r['learning']['applied'])
         self.assertTrue((self.path/'learning.json').exists())
@@ -337,6 +340,7 @@ class RuntimeTest(unittest.TestCase):
         record = b.record_learning(self.path, state, answer)
         skills = shutil.copytree(b.SKILLS, self.root / 'plugin' / 'skills')
         shutil.copy(b.SKILLS.parent / 'PILLARS.md', skills.parent)
+        shutil.copytree(b.SKILLS.parent / 'prompt_intelligence', skills.parent / 'prompt_intelligence')
         b.adopt(self.path, state, skills)
         self.assertEqual(record['pillar_check']['new_sha256'], b.digest(revised))
         self.assertEqual((skills / 'research' / 'SKILL.md').read_bytes(), revised.encode())
@@ -349,11 +353,16 @@ class RuntimeTest(unittest.TestCase):
         self.path = Path(result.stdout.strip())
         state = b.load(self.path)
         self.assertTrue(state['previous_learning']['version_matches'])
+        # The documented vendoring layout (skills/, prompt_intelligence/, PILLARS.md side by side) snapshots the pillars.
+        self.assertEqual(state['pillars_sha256'], b.digest((skills.parent / 'PILLARS.md').read_bytes().decode('utf-8')))
         self.stage(state)
         self.assertTrue(b.review_payload(self.path, state)['effective_prompt'].startswith(revised))
         b.apply_review(self.path, state, self.review(state))
         refs = [state['results'][0]['result']]
         assessment = {'status': 'improved', 'reason': 'The receipt cites the outcome.', 'evidence_ids': refs}
+        unchecked = {k: v for k, v in answer.items() if k != 'pillar_check'}
+        with self.assertRaisesRegex(ValueError, 'pillar'):
+            b.record_learning(self.path, b.load(self.path), {**unchecked, 'evidence_ids': refs, 'prior_assessment': assessment})
         followup = b.record_learning(self.path, state, {**answer, 'decision': 'unchanged',
                                      'evidence_ids': refs, 'prior_assessment': assessment})
         self.assertEqual(followup['prior_assessment']['status'], 'improved')
@@ -521,6 +530,9 @@ class RuntimeTest(unittest.TestCase):
             project_version = tomllib.loads(pyproject)['project']['version']
         self.assertEqual(project_version, m['version'])
         for name in ['cmem-build','idea','intent',*b.STAGES,'prompt-intelligence','prompt-designer','prompt-audit']:
-            self.assertIn('\nname: '+name+'\n',(ROOT/'skills'/name/'SKILL.md').read_text())
+            self.assertIn('\nname: '+name+'\n',b.skill_source(name).read_text())
+        self.assertFalse((ROOT/'skills'/'prompt-intelligence').exists())
+        self.assertEqual(b.skill_source('prompt-intelligence'),ROOT/'prompt_intelligence/skills/prompt-intelligence/SKILL.md')
+        self.assertIn('./prompt_intelligence/skills/',m['skills'])
 
 if __name__=='__main__':unittest.main()
