@@ -658,6 +658,26 @@ class RunnerLedgerTest(unittest.TestCase):
         self.accept_or_revise(path, 'accept')
         self.assertEqual(runner.load(path)['status'], 'endpoint-reached')
 
+    def test_acknowledgment_applies_to_a_retry_dispatched_by_an_older_runner(self):
+        path, _ = self.start('make-plan')
+        self.cli('prepare', str(path))
+        self.cli('finish', str(path), payload={'status': 'complete', 'summary': 'done',
+                                               'evidence': [{'kind': 'document', 'ref': 'r', 'description': 'd'}]})
+        revise = self.accept_or_revise(path, 'revise', 'Cite the source.')['intervention_id']
+        self.cli('prepare', str(path))
+        state = runner.load(path)
+        runner.find_event(state, state['inflight']).pop('steering')  # the dispatch format older runners wrote
+        for s in state['steering']:
+            s.pop('intent_version')
+        runner.save(path, state)
+        self.cli('finish', str(path), payload={'status': 'complete', 'summary': 'cited', 'steering_applied': True,
+                                               'evidence': [{'kind': 'document', 'ref': 'r', 'description': 'd'}]})
+        rows = [r['delivery'] for r in pi.query(runner.ledger_path(path), type='intervention') if r['intervention_event'] == revise]
+        self.assertEqual(rows, ['next-attempt', 'applied'])
+        self.accept_or_revise(path, 'accept')
+        self.assertEqual(runner.current_stage(runner.load(path)), 'make-plan')
+        self.assertEqual(self.cli('prepare', str(path))['steering_ids'], [])
+
     def test_codex_adapter_takes_correction_ids_from_the_start_message(self):
         sys.path.insert(0, str(ROOT / 'tests'))
         from fake_codex import fake_codex
