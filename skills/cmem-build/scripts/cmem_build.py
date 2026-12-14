@@ -194,30 +194,32 @@ def init(request, intent, cwd, endpoint, home=DEFAULT_HOME, previous_run=None):
     run_id = uuid.uuid4().hex[:16]
     path = Path(home).expanduser().resolve()/'runs'/run_id
     path.mkdir(parents=True, mode=0o700)
-    atomic(path/'original-request-and-human-clarifications.md', original+'\n')
-    state = {'schema': 1, 'run_id': run_id, 'cwd': str(cwd), 'endpoint': endpoint,
-             'status': 'active', 'stage_index': 0, 'intent_versions': [{'version':1,'items':items,'note':'Initial human intent'}],
-             'skills':snapshot_skills(path), 'attempt':0, 'pending':None, 'inflight':None, 'assessments':{}, 'results':[],
-             'events':[], 'steering':[], 'learning':None, 'pillars_sha256':snapshot_pillars(path)}
-    if previous_run:
-        prior=load(Path(previous_run))
-        change=prior.get('learning')
-        if change and change.get('applied'):
-            state['previous_learning']={k:change[k] for k in ('skill','new_sha256','pattern','hypothesis','next_test','base_sha256')}
-            state['previous_learning']['run_id']=prior['run_id']
-            state['previous_learning']['revision_id']=link_previous_revision(path,state,Path(previous_run),prior,change)
-            skill = change['skill']
-            state['previous_learning']['version_matches'] = (
-                skill in state['skills']
-                and digest(read_hashed_text(path / 'skills' / f'{skill}.md', prior)) == change['new_sha256']
-            )
-        else:
-            raise ValueError('Previous run must contain an adopted skill revision.')
-    event(state, 'initialized', request_sha256=digest(original), endpoint=endpoint)
-    record_intentions(path, state)
-    save(path,state)
-    flush_ledger(path, state)
-    return path
+    # Hold the run lock until the first save and ledger flush finish, so no command can act on a half-initialized run.
+    with lock(path):
+        atomic(path/'original-request-and-human-clarifications.md', original+'\n')
+        state = {'schema': 1, 'run_id': run_id, 'cwd': str(cwd), 'endpoint': endpoint,
+                 'status': 'active', 'stage_index': 0, 'intent_versions': [{'version':1,'items':items,'note':'Initial human intent'}],
+                 'skills':snapshot_skills(path), 'attempt':0, 'pending':None, 'inflight':None, 'assessments':{}, 'results':[],
+                 'events':[], 'steering':[], 'learning':None, 'pillars_sha256':snapshot_pillars(path)}
+        if previous_run:
+            prior=load(Path(previous_run))
+            change=prior.get('learning')
+            if change and change.get('applied'):
+                state['previous_learning']={k:change[k] for k in ('skill','new_sha256','pattern','hypothesis','next_test','base_sha256')}
+                state['previous_learning']['run_id']=prior['run_id']
+                state['previous_learning']['revision_id']=link_previous_revision(path,state,Path(previous_run),prior,change)
+                skill = change['skill']
+                state['previous_learning']['version_matches'] = (
+                    skill in state['skills']
+                    and digest(read_hashed_text(path / 'skills' / f'{skill}.md', prior)) == change['new_sha256']
+                )
+            else:
+                raise ValueError('Previous run must contain an adopted skill revision.')
+        event(state, 'initialized', request_sha256=digest(original), endpoint=endpoint)
+        record_intentions(path, state)
+        save(path,state)
+        flush_ledger(path, state)
+        return path
 
 
 def link_previous_revision(path,state,previous_run,prior,change):
@@ -862,6 +864,9 @@ def adopt(path,state,skill_root):
         # A previous apply saved the run but failed to write learning.json: finish that write.
         want=json.dumps(record,indent=2,ensure_ascii=False)+'\n'
         if not receipt.exists() or receipt.read_text(encoding='utf-8')!=want:
+            target=Path(skill_root).resolve()/record['skill']/'SKILL.md'
+            if record.get('adopted_target') not in (None,str(target)):
+                raise ValueError(f"The revision was adopted into {record['adopted_target']}. Rerun apply with that skill root.")
             flush_ledger(path,state); atomic(receipt,want); return
     if not record or record['decision']!='propose' or record['applied']: raise ValueError('No unapplied proposal.')
     target=Path(skill_root).resolve()/record['skill']/'SKILL.md'
@@ -886,6 +891,7 @@ def adopt(path,state,skill_root):
         save(path,state)  # persisted before the source changes, so a failed save below can be retried
         atomic(target,record['after'])
     record.pop('adoption_pending',None)
+    record['adopted_target']=str(target)
     record['applied']=True;record['applied_at']=now();event(state,'learning-applied',skill=record['skill'],base_sha256=record['base_sha256'],new_sha256=record['new_sha256'])
     record['revision_record_id']=ledger(path,state,'skill_revision',skill=record['skill'],base_sha256=record['base_sha256'],
                                         new_sha256=record['new_sha256'],pattern=record['pattern'],next_test=record['next_test'])

@@ -588,6 +588,12 @@ class RunnerLedgerTest(unittest.TestCase):
         with patch.object(runner, 'atomic', side_effect=failing), self.assertRaisesRegex(OSError, 'disk full'):
             runner.adopt(path, runner.load(path), src)
         self.assertFalse(json.loads((path / 'learning.json').read_text(encoding='utf-8'))['applied'])
+        other = self.root / 'other'; (other / 'research').mkdir(parents=True)
+        (other / 'research' / 'SKILL.md').write_text(skill, encoding='utf-8', newline='')
+        p = subprocess.run([sys.executable, str(SCRIPT), 'apply', str(path), '--skill-root', str(other), '--approve'], capture_output=True, text=True)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('Rerun apply with that skill root', p.stderr)
+        self.assertFalse(json.loads((path / 'learning.json').read_text(encoding='utf-8'))['applied'])
         p = subprocess.run([sys.executable, str(SCRIPT), 'apply', str(path), '--skill-root', str(src), '--approve'], capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stderr)
         receipt = json.loads((path / 'learning.json').read_text(encoding='utf-8'))
@@ -737,6 +743,23 @@ class RunnerLedgerTest(unittest.TestCase):
                 self.assertEqual(final[iv], 'next-attempt')
                 self.accept_or_revise(path, 'revise', 'Address the correction.')
                 self.assertIn(iv, self.cli('prepare', str(path))['steering_ids'])
+
+    def test_init_holds_the_run_lock_through_its_first_ledger_flush(self):
+        real, seen = pi.record, {}
+        def paused(ledger, record_type, **kwargs):
+            if 'proc' not in seen:
+                run_dir = next((self.root / 'home' / 'runs').iterdir())
+                seen['proc'] = subprocess.run([sys.executable, str(SCRIPT), 'prepare', str(run_dir)], capture_output=True, text=True)
+            return real(ledger, record_type, **kwargs)
+        with patch.object(runner.pi, 'record', side_effect=paused):
+            path = runner.init(self.root / 'request.md', self.root / 'intent.md', self.root, 'research', self.root / 'home')
+        # A command during initialization is refused instead of having its dispatch overwritten.
+        self.assertNotEqual(seen['proc'].returncode, 0)
+        self.assertIn('Build is locked', seen['proc'].stderr)
+        out = self.cli('prepare', str(path))
+        state = runner.load(path)
+        self.assertEqual(state['inflight'], out['dispatch_id'])
+        self.assertIsNotNone(runner.find_event(state, out['dispatch_id']))
 
     def test_codex_adapter_takes_correction_ids_from_the_start_message(self):
         sys.path.insert(0, str(ROOT / 'tests'))
