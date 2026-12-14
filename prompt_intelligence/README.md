@@ -10,10 +10,10 @@ Each record is one JSON line in an append-only ledger file. Every record has `sc
 | --- | --- | --- |
 | `intention` | `intent_id`, `text`, `intent_version` | One agreed human intention, per intent version |
 | `verdict` | `stage`, `review_type`, `decision`, `reason`, `assessments` | One review decision with its per-intention assessments |
-| `intervention` | `stage`, `message`, `delivery` | A correction and how it reached the agent: `recorded`, `sent`, `deferred` or `next-attempt` |
+| `intervention` | `stage`, `message`, `delivery` | A correction and how it reached the agent: `recorded`, `sent`, `deferred`, `next-attempt` or `applied`. Later records with the same `intervention_event` update the delivery |
 | `learning_proposal` | `decision`, `reason`, `evidence_ids`, `pattern`, `hypothesis`, `next_test` | The once-per-run learning decision; a proposal also needs `skill`, `base_sha256`, `new_sha256` |
 | `skill_revision` | `skill`, `base_sha256`, `new_sha256` | A proposal a human adopted |
-| `revision_outcome` | `revision_run_id`, `status`, `reason`, `evidence_ids` | A later run's verdict on an adopted revision: `improved`, `regressed`, `inconclusive` or `not-comparable` |
+| `revision_outcome` | `revision_id`, `skill`, `status`, `reason`, `evidence_ids` | A later run's verdict on the `skill_revision` record whose `id` is `revision_id`: `improved`, `regressed`, `inconclusive` or `not-comparable` |
 
 The ledger holds review and learning records only. It does not hold session history or observations; the host's memory engine keeps those. Keep the ledger file private. It can quote prompts, corrections and diffs.
 
@@ -29,7 +29,7 @@ pi.skill_history(ledger_path, 'do')                       # proposals, revisions
 pi.SKILL_PATH                                             # the reviewer skill shipped with the package
 ```
 
-`record` validates before it writes and raises `LedgerError` for a bad record. Appends take a POSIX file lock where one is available.
+`record` validates before it writes and raises `LedgerError` for a bad record. It writes each record as one complete line under a POSIX file lock where one is available, drops a partial last line left by an interrupted append, and sets the file to mode 0600. Pass `record_id=` (and `at=`) to write a record you queued earlier: a record already stored under that id is not written again, so a host can retry safely.
 
 ## Command line
 

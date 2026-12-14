@@ -54,6 +54,9 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(len(s['results']),6)
         self.assertEqual(len(list((self.path/'artifacts').glob('*.md'))),6)
         self.assertEqual(sum(e['kind']=='steering-sent' for e in s['events']),1)
+        deliveries=[r['delivery'] for r in b.pi.query(b.ledger_path(self.path),type='intervention') if r.get('intervention_event')==next(e['id'] for e in s['events'] if e['kind']=='intervention' and e.get('review') and b.find_event(s,e['review'])['review_type']=='live')]
+        self.assertEqual(deliveries[0],'recorded');self.assertIn(deliveries[-1],('applied','next-attempt'))
+        self.assertEqual(b.load(self.path).get('ledger_outbox'),[])
         self.assertEqual(r['learning']['decision'],'propose');self.assertIn('Inspect the requested artifact',r['learning']['after'])
         self.assertFalse(r['learning']['applied'])
         self.assertTrue((self.path/'learning.json').exists())

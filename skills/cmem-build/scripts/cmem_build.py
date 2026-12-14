@@ -147,7 +147,25 @@ def ledger_path(path):
 
 
 def ledger(path, state, record_type, **fields):
-    return pi.record(ledger_path(path), record_type, source=LEDGER_SOURCE, run_id=state['run_id'], **fields)
+    """Queue one Prompt Intelligence record in the run state.
+
+    Call this before the save that commits the matching state change, then call
+    flush_ledger. A queued record survives a failed append and is written once,
+    under its queued id, by the next flush.
+    """
+    fields = {'source': LEDGER_SOURCE, 'run_id': state['run_id'], **fields}
+    row = pi.validate(record_type, fields)
+    state.setdefault('ledger_outbox', []).append({'id': row['id'], 'at': row['at'], 'type': record_type, 'fields': fields})
+    return row['id']
+
+
+def flush_ledger(path, state):
+    outbox = state.get('ledger_outbox') or []
+    while outbox:
+        row = outbox[0]
+        pi.record(ledger_path(path), row['type'], record_id=row['id'], at=row['at'], **row['fields'])
+        outbox.pop(0)
+        save(path, state)
 
 
 def record_intentions(path, state):
@@ -189,6 +207,9 @@ def init(request, intent, cwd, endpoint, home=DEFAULT_HOME, previous_run=None):
         if change and change.get('applied'):
             state['previous_learning']={k:change[k] for k in ('skill','new_sha256','pattern','hypothesis','next_test','base_sha256')}
             state['previous_learning']['run_id']=prior['run_id']
+            state['previous_learning']['revision_id']=change.get('revision_record_id') or next(
+                (r['id'] for r in reversed(pi.query(ledger_path(previous_run), type='skill_revision', run_id=prior['run_id'], skill=change['skill']))
+                 if r.get('source')==LEDGER_SOURCE and r.get('new_sha256')==change['new_sha256']), None)
             skill = change['skill']
             state['previous_learning']['version_matches'] = (
                 skill in state['skills']
@@ -197,8 +218,9 @@ def init(request, intent, cwd, endpoint, home=DEFAULT_HOME, previous_run=None):
         else:
             raise ValueError('Previous run must contain an adopted skill revision.')
     event(state, 'initialized', request_sha256=digest(original), endpoint=endpoint)
-    save(path,state)
     record_intentions(path, state)
+    save(path,state)
+    flush_ledger(path, state)
     return path
 
 
@@ -592,12 +614,13 @@ def apply_review(path,state,decision):
         elif choice=='blocked' or source['status']=='blocked':
             state['status']='blocked'; event(state,'blocked',stage=stage,reason=reason)
     state['pending']=None
-    save(path,state)
     ledger(path,state,'verdict',stage=stage,review_type=kind,decision=choice,reason=reason,
            assessments=updates,review_event=ref,source_event=source['id'])
     if correction:
         ledger(path,state,'intervention',stage=stage,message=correction,review_event=ref,intervention_event=iv,
                delivery='next-attempt' if kind=='stage' else 'recorded')
+    save(path,state)
+    flush_ledger(path,state)
     return correction
 
 
@@ -664,7 +687,7 @@ def run_agent(path,state,agent,reviewer,timeout,review_timeout,live_budget):
                     break
         finally: lines.put((monotonic(),None))
     threading.Thread(target=read_lines,daemon=True).start()
-    result=None; checked=0; seen=set(); corrections=[]
+    result=None; checked=0; seen=set(); corrections=[]; live_interventions=[]
     try:
         proc.stdin.write(json.dumps(start)+'\n'); proc.stdin.flush()
         while True:
@@ -710,9 +733,11 @@ def run_agent(path,state,agent,reviewer,timeout,review_timeout,live_budget):
                     event(state,'steering-sent',stage=current_stage(state),message=correction);delivery='sent'
                 except (BrokenPipeError,OSError):
                     event(state,'steering-deferred',stage=current_stage(state),message=correction);delivery='deferred'
-                save(path,state)
+                live_interventions.append((state['steering'][-1]['id'],correction))
                 ledger(path,state,'intervention',stage=current_stage(state),message=correction,
                        intervention_event=state['steering'][-1]['id'],delivery=delivery)
+                save(path,state)
+                flush_ledger(path,state)
         proc.stdin.close()
         rc=proc.wait(timeout=max(1,deadline-monotonic()))
         if rc or result is None: raise RuntimeError(f'Agent exited {rc} without a successful receipt.')
@@ -723,7 +748,13 @@ def run_agent(path,state,agent,reviewer,timeout,review_timeout,live_budget):
             notice = '\nLive correction remains to be addressed at the next safe checkpoint.'
             if len(summary) + len(notice) <= MAX_SUMMARY_CHARS:
                 result['summary'] = summary + notice
+        # Final disposition of each live correction: applied in this attempt, or carried into the next one.
+        applied=result.get('steering_applied') is True
+        for intervention_event,message in live_interventions:
+            ledger(path,state,'intervention',stage=current_stage(state),message=message,
+                   intervention_event=intervention_event,delivery='applied' if applied else 'next-attempt')
         record_result(path,state,result)
+        flush_ledger(path,state)
         automated_review(path,state,reviewer,review_timeout,'stage')
     finally:
         if proc.poll() is None:
@@ -821,16 +852,18 @@ def record_learning(path,state,answer):
     record=validate_answer(validate_learning,state,answer,payload)
     state['learning']=record
     event(state,'learning',decision=record['decision'],evidence=record['evidence_ids'],reason=record['reason'],pattern=record['pattern'],hypothesis=record['hypothesis'],skill=record.get('skill'),instruction_excerpt=record.get('instruction_excerpt'))
-    save(path,state)
-    atomic(Path(path)/'learning.json',json.dumps(record,indent=2,ensure_ascii=False)+'\n')
     optional={k:record[k] for k in ('skill','base_sha256','new_sha256','instruction_excerpt','diff','pillar_check') if k in record}
     ledger(path,state,'learning_proposal',decision=record['decision'],reason=record['reason'],evidence_ids=record['evidence_ids'],
            pattern=record['pattern'],hypothesis=record['hypothesis'],next_test=record['next_test'],alternative=record['alternative'],**optional)
     prior=record.get('prior_assessment')
-    if prior:
-        ledger(path,state,'revision_outcome',revision_run_id=prior['run_id'],skill=state['previous_learning']['skill'],
+    revision_id=(state.get('previous_learning') or {}).get('revision_id')
+    if prior and revision_id:
+        ledger(path,state,'revision_outcome',revision_id=revision_id,revision_run_id=prior['run_id'],skill=state['previous_learning']['skill'],
                new_sha256=state['previous_learning']['new_sha256'],status=prior['status'],reason=prior['reason'],
                evidence_ids=prior['evidence_ids'])
+    save(path,state)
+    atomic(Path(path)/'learning.json',json.dumps(record,indent=2,ensure_ascii=False)+'\n')
+    flush_ledger(path,state)
     return record
 
 
@@ -850,9 +883,10 @@ def adopt(path,state,skill_root):
             raise ValueError('Proposal differs from the pillar-reviewed text.')
     atomic(target,record['after'])
     record['applied']=True;record['applied_at']=now();event(state,'learning-applied',skill=record['skill'],base_sha256=record['base_sha256'],new_sha256=record['new_sha256'])
+    record['revision_record_id']=ledger(path,state,'skill_revision',skill=record['skill'],base_sha256=record['base_sha256'],
+                                        new_sha256=record['new_sha256'],pattern=record['pattern'],next_test=record['next_test'])
     save(path,state); atomic(Path(path)/'learning.json',json.dumps(record,indent=2,ensure_ascii=False)+'\n')
-    ledger(path,state,'skill_revision',skill=record['skill'],base_sha256=record['base_sha256'],new_sha256=record['new_sha256'],
-           pattern=record['pattern'],next_test=record['next_test'])
+    flush_ledger(path,state)
 
 
 def report(state):
@@ -877,8 +911,10 @@ def revise_intent(path,state,intent,note):
             items.append({'id':f'I{next_id:02d}','text':x,'source':f'human-intent-revision-{v}'});next_id+=1
     state['intent_versions'].append({'version':v,'items':items,'note':note})
     state['assessments']={};state['stage_index']=0
-    event(state,'human-intent-revision',version=v,note=note);save(path,state)
+    event(state,'human-intent-revision',version=v,note=note)
     record_intentions(path,state)
+    save(path,state)
+    flush_ledger(path,state)
 
 
 def main(argv=None):
@@ -906,6 +942,8 @@ def main(argv=None):
     path=Path(a.run_dir).resolve()
     with (contextlib.nullcontext() if a.cmd in ('status','graph','review-input') else lock(path)):
         state=load(path)
+        if state.get('ledger_outbox') and a.cmd not in ('status','graph','review-input'):
+            flush_ledger(path,state)  # finish ledger writes a failed command left queued
         if a.cmd=='status': out=report(state)
         elif a.cmd=='graph':
             all_intents={i['id']:i for v in state['intent_versions'] for i in v['items']}
