@@ -708,6 +708,36 @@ class RunnerLedgerTest(unittest.TestCase):
         final = {r['intervention_event']: r['delivery'] for r in pi.query(runner.ledger_path(path), type='intervention')}
         self.assertEqual(final[iv], 'next-attempt')
 
+    def adapter_attempt_with_unsent_correction(self, legacy):
+        path, state = self.start()
+        runner.prepare(path, state, adapter=not legacy)
+        runner.record_checkpoint(path, state, {'kind': 'finding', 'summary': 'Drift.',
+                                               'evidence': [{'kind': 'observation', 'ref': 'x', 'description': 'Drift.'}]})
+        runner.apply_review(path, state, {'decision': 'steer', 'reason': 'Drift.', 'message': 'Cite it.', 'assessments': []})
+        iv = state['steering'][-1]['id']
+        if legacy:  # an older runner recorded the failed send as an event only
+            runner.event(state, 'steering-deferred', stage='research', message='Cite it.')
+            state['steering'][-1].pop('intent_version')
+            runner.find_event(state, state['inflight']).pop('steering')
+        runner.save(path, state)  # interrupted here: the correction was never sent
+        return path, iv
+
+    def test_recovered_finish_keeps_an_unsent_adapter_correction_outstanding(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                self.tmp.cleanup(); self.tmp = tempfile.TemporaryDirectory(); self.root = Path(self.tmp.name)
+                (self.root / 'request.md').write_text('Create a verified synthetic artifact.')
+                (self.root / 'intent.md').write_text('- Deliver the requested artifact.\n- Verify it independently.\n')
+                path, iv = self.adapter_attempt_with_unsent_correction(legacy)
+                self.cli('finish', str(path), payload={'status': 'complete', 'summary': 'done', 'steering_applied': True,
+                                                       'evidence': [{'kind': 'document', 'ref': 'r', 'description': 'd'}]})
+                state = runner.load(path)
+                self.assertEqual(runner.find_event(state, state['pending']['ref'])['status'], 'continue')
+                final = {r['intervention_event']: r['delivery'] for r in pi.query(runner.ledger_path(path), type='intervention')}
+                self.assertEqual(final[iv], 'next-attempt')
+                self.accept_or_revise(path, 'revise', 'Address the correction.')
+                self.assertIn(iv, self.cli('prepare', str(path))['steering_ids'])
+
     def test_codex_adapter_takes_correction_ids_from_the_start_message(self):
         sys.path.insert(0, str(ROOT / 'tests'))
         from fake_codex import fake_codex
