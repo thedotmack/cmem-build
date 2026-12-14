@@ -260,7 +260,12 @@ def read_skill(path,name,state):
 
 def current_intent(state,s):
     """A correction made under an earlier intent version is superseded by the human's revision (it stays in the ledger)."""
-    return s.get('intent_version',state['intent_versions'][-1]['version'])==state['intent_versions'][-1]['version']
+    if 'intent_version' in s:
+        return s['intent_version']==state['intent_versions'][-1]['version']
+    # Older runners did not store the version: the correction is superseded if a revision came after it.
+    ids=[e['id'] for e in state['events']]
+    revisions=[i for i,e in enumerate(state['events']) if e['kind']=='human-intent-revision']
+    return not revisions or s['id'] not in ids or ids.index(s['id'])>revisions[-1]
 
 
 def outstanding_steering(state):

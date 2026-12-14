@@ -636,6 +636,27 @@ class RunnerLedgerTest(unittest.TestCase):
         rows = [r['delivery'] for r in pi.query(runner.ledger_path(path), type='intervention') if r['intervention_event'] == revise]
         self.assertEqual(rows, ['next-attempt'])  # preserved, not falsely acknowledged
 
+    def test_intent_revision_supersedes_an_unversioned_legacy_correction(self):
+        path, _ = self.start()
+        self.cli('prepare', str(path))
+        self.cli('finish', str(path), payload={'status': 'complete', 'summary': 'done',
+                                               'evidence': [{'kind': 'document', 'ref': 'r', 'description': 'd'}]})
+        self.accept_or_revise(path, 'revise', 'Include B.')
+        state = runner.load(path)
+        for s in state['steering']:
+            s.pop('intent_version')  # the format older runners wrote
+        runner.save(path, state)
+        new_intent = self.root / 'intent-v2.md'
+        new_intent.write_text('- Deliver the requested artifact without B.\n- Verify it independently.\n')
+        p = subprocess.run([sys.executable, str(SCRIPT), 'revise-intent', str(path), '--intent', str(new_intent),
+                            '--human-note', 'Exclude B after all.'], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.cli('prepare', str(path))['steering_ids'], [])
+        self.cli('finish', str(path), payload={'status': 'complete', 'summary': 'done without B',
+                                               'evidence': [{'kind': 'document', 'ref': 'r', 'description': 'd'}]})
+        self.accept_or_revise(path, 'accept')
+        self.assertEqual(runner.load(path)['status'], 'endpoint-reached')
+
     def test_codex_adapter_takes_correction_ids_from_the_start_message(self):
         sys.path.insert(0, str(ROOT / 'tests'))
         from fake_codex import fake_codex

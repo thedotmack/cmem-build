@@ -353,11 +353,16 @@ class RuntimeTest(unittest.TestCase):
         self.path = Path(result.stdout.strip())
         state = b.load(self.path)
         self.assertTrue(state['previous_learning']['version_matches'])
+        # The documented vendoring layout (skills/, prompt_intelligence/, PILLARS.md side by side) snapshots the pillars.
+        self.assertEqual(state['pillars_sha256'], b.digest((skills.parent / 'PILLARS.md').read_bytes().decode('utf-8')))
         self.stage(state)
         self.assertTrue(b.review_payload(self.path, state)['effective_prompt'].startswith(revised))
         b.apply_review(self.path, state, self.review(state))
         refs = [state['results'][0]['result']]
         assessment = {'status': 'improved', 'reason': 'The receipt cites the outcome.', 'evidence_ids': refs}
+        unchecked = {k: v for k, v in answer.items() if k != 'pillar_check'}
+        with self.assertRaisesRegex(ValueError, 'pillar'):
+            b.record_learning(self.path, b.load(self.path), {**unchecked, 'evidence_ids': refs, 'prior_assessment': assessment})
         followup = b.record_learning(self.path, state, {**answer, 'decision': 'unchanged',
                                      'evidence_ids': refs, 'prior_assessment': assessment})
         self.assertEqual(followup['prior_assessment']['status'], 'improved')
