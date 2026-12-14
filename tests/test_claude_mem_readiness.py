@@ -3,13 +3,11 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
-import sqlite3
 
 from fake_codex import fake_codex
 
@@ -18,15 +16,6 @@ SCRIPT = ROOT / 'skills/cmem-build/scripts/cmem_build.py'
 SPEC = importlib.util.spec_from_file_location('cmem_build_ready', SCRIPT)
 runner = importlib.util.module_from_spec(SPEC); SPEC.loader.exec_module(runner)
 FIXTURE = ROOT / 'tests/fixture_adapter.py'
-TIMELINE = 'Access Claude-Mem Rules + Tools: ~/.claude-mem/RULES-AND-TOOLS.md\n\n### Dec 14, 2026\nS1 Fixture session'
-
-
-def launcher(path, context=TIMELINE):
-    """A fake claude-mem launcher that answers 'hook <platform> context' like the real hook."""
-    path.write_text('#!' + sys.executable + '\nimport json, sys\nassert sys.argv[1:2] == ["hook"] and sys.argv[3] == "context", sys.argv\n'
-                    'json.loads(sys.stdin.read())\nprint(json.dumps({"hookSpecificOutput": {"additionalContext": ' + json.dumps(context) + '}}))\n')
-    path.chmod(path.stat().st_mode | stat.S_IXUSR)
-    return path
 
 
 class ReadinessTest(unittest.TestCase):
@@ -69,8 +58,9 @@ class ReadinessTest(unittest.TestCase):
         ready = [e for e in state['events'] if e['kind'] == 'claude-mem-ready']
         self.assertEqual(len(ready), 1)
         self.assertEqual((ready[0]['host'], ready[0]['timeline'], ready[0]['worker_version']), ('command', 'present', 'fixture'))
+        self.assertEqual([(x['role'], x['timeline_row'], x['tool_events']) for x in ready[0]['launches']], [('agent', '#S1', 1), ('reviewer', '#S1', 1)])
         self.assertLess(state['events'].index(ready[0]), next(i for i, e in enumerate(state['events']) if e['kind'] == 'dispatch'))
-        self.assertNotIn('Fixture session', (self.path / 'state.json').read_text())
+        self.assertNotIn('additionalContext', (self.path / 'state.json').read_text())
 
     def test_run_and_prepare_fail_loudly_when_no_host_is_named(self):
         self.start()
@@ -85,13 +75,14 @@ class ReadinessTest(unittest.TestCase):
         state = runner.load(self.path)
         self.assertEqual([e['kind'] for e in state['events']][-2:], ['claude-mem-ready', 'dispatch'])
 
-    def test_worker_down_or_probe_without_timeline_blocks_the_run(self):
+    def test_worker_down_or_unverified_launch_blocks_the_run(self):
         self.start()
         self.assert_not_started(self.run_build({'CLAUDE_MEM_WORKER_URL': 'http://127.0.0.1:9'}), 'health check')
         self.assert_not_started(self.run_build({'FAKE_CLAUDE_MEM_PROBE': 'fail'}), 'worker unavailable')
-        self.assert_not_started(self.run_build({'FAKE_CLAUDE_MEM_PROBE': 'unrelated'}), 'no Claude-Mem context')
-        self.assert_not_started(self.run_build({'FAKE_CLAUDE_MEM_PROBE': 'unavailable'}), 'no Claude-Mem context')
-        self.assert_not_started(self.run_build({'CMEM_BUILD_CLAUDE_MEM_PROBE': ''}), 'needs a probe command')
+        self.assert_not_started(self.run_build({'FAKE_CLAUDE_MEM_PROBE': 'no-context'}), 'agent launch', 'got no Claude-Mem timeline')
+        # The hook answered with a valid timeline row, but Claude-Mem never recorded the session.
+        self.assert_not_started(self.run_build({'FAKE_CLAUDE_MEM_PROBE': 'unrecorded'}), 'recorded no session for the agent launch')
+        self.assert_not_started(self.run_build({'CMEM_BUILD_CLAUDE_MEM_PROBE': ''}), 'needs a launch probe')
 
     def test_failed_check_leaves_pending_review_and_learning_uncalled(self):
         self.start()
@@ -134,16 +125,7 @@ class ReadinessTest(unittest.TestCase):
     def claude_mem_data(self):
         data = self.root / 'claude-mem'; data.mkdir(exist_ok=True)
         (data / 'claude-mem.db').unlink(missing_ok=True)
-        db = sqlite3.connect(data / 'claude-mem.db')
-        with db:
-            db.executescript('''
-                CREATE TABLE user_prompts (id INTEGER PRIMARY KEY, content_session_id TEXT, prompt_text TEXT);
-                CREATE TABLE sdk_sessions (id INTEGER PRIMARY KEY, content_session_id TEXT, memory_session_id TEXT, project TEXT);
-                CREATE TABLE observations (id INTEGER PRIMARY KEY, memory_session_id TEXT, project TEXT, created_at_epoch INTEGER);
-                CREATE TABLE tool_uses (id INTEGER PRIMARY KEY, content_session_id TEXT, project TEXT);
-                CREATE TABLE session_summaries (id INTEGER PRIMARY KEY, memory_session_id TEXT, project TEXT, created_at_epoch INTEGER);
-                INSERT INTO session_summaries (id, memory_session_id, project, created_at_epoch) VALUES (1, 'old', 'proj', 1), (2, 'old', 'other', 1);''')
-        db.close()
+        claude_mem_fixture.create_db(data / 'claude-mem.db')
         return data
 
     def codex_check(self, probe='ok', **home):
@@ -196,15 +178,11 @@ class ReadinessTest(unittest.TestCase):
         self.assertEqual([x['role'] for x in ready['launches']], ['agent', 'reviewer'])
         self.assertTrue(all(x['tool_events'] >= 1 for x in ready['launches']))
 
-    def test_claude_code_host_needs_the_enabled_plugin(self):
-        config = self.root / 'claude'; config.mkdir()
-        bindir = self.root / 'bin'; bindir.mkdir(); launcher(bindir / 'claude-mem')
-        env = {'CLAUDE_CONFIG_DIR': str(config), 'PATH': f'{bindir}{os.pathsep}{os.environ["PATH"]}'}
-        with patch.dict(os.environ, env):
-            with self.assertRaisesRegex(runner.ClaudeMemNotReady, 'plugin is not enabled'):
-                runner.check_claude_mem('claude-code', self.root)
-            (config / 'settings.json').write_text(json.dumps({'enabledPlugins': {'claude-mem@thedotmack': True}}))
-            self.assertEqual(runner.check_claude_mem('claude-code', self.root)['host'], 'claude-code')
+    def test_claude_code_host_stops_until_launches_can_be_verified(self):
+        with self.assertRaisesRegex(runner.ClaudeMemNotReady, 'cannot yet launch Claude Code.*--claude-mem-probe'):
+            runner.check_claude_mem('claude-code', self.root)
+        self.start()
+        self.assert_not_started(self.run_build({'CMEM_BUILD_CLAUDE_MEM_HOST': 'claude-code'}), 'cannot yet launch Claude Code')
 
     def test_worker_url_comes_from_the_claude_mem_pid_file(self):
         data = self.root / 'cm'; data.mkdir()

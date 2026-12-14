@@ -1,5 +1,6 @@
 import claude_mem_fixture  # noqa: F401  (stand-in Claude-Mem for readiness checks)
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -38,8 +39,9 @@ class ReviewRecoveryTest(unittest.TestCase):
         self.agent = json.dumps([sys.executable, str(ADAPTER), 'agent'])
         self.reviewer = json.dumps([sys.executable, str(ADAPTER), 'scripted-reviewer', str(self.script)])
 
-    def cli(self, *args, success=True):
-        proc = subprocess.run([sys.executable, RUNNER, *args], capture_output=True, text=True, timeout=15)
+    def cli(self, *args, success=True, env=None):
+        proc = subprocess.run([sys.executable, RUNNER, *args], capture_output=True, text=True, timeout=15,
+                              env={**os.environ, **(env or {})})
         self.assertEqual(proc.returncode, 0 if success else 1, proc.stderr)
         self.assertNotIn('Traceback', proc.stderr)
         return proc
@@ -146,6 +148,22 @@ class ReviewRecoveryTest(unittest.TestCase):
         self.assert_counts(dispatch=1, stage_result=1, review=1, learning=1, review_rejected=1)
         self.assertEqual(self.state()['results'], state['results'])
         self.assertEqual(json.loads((self.path / 'learning.json').read_text()), self.state()['learning'])
+
+    def test_learning_retry_keeps_a_claude_mem_host_given_on_the_command_line(self):
+        self.start()
+        flags_only = {'CMEM_BUILD_CLAUDE_MEM_HOST': '', 'CMEM_BUILD_CLAUDE_MEM_PROBE': ''}
+        probe = claude_mem_fixture.ENV['CMEM_BUILD_CLAUDE_MEM_PROBE']
+        invalid = answer({'decision': 'unchanged', 'reason': 'Fixture.', 'evidence_ids': ['imaginary']})
+        self.script.write_text(json.dumps([None, invalid, invalid]))
+        failure = self.cli('run', self.path, '--agent', self.agent, '--reviewer', self.reviewer, '--review-timeout', '5',
+                           '--claude-mem-host', 'command', '--claude-mem-probe', probe, success=False, env=flags_only)
+        retry = shlex.split(failure.stderr.split('Retry with: ')[1])
+        self.assertEqual(retry[retry.index('--claude-mem-host') + 1], 'command')
+        self.assertEqual(json.loads(retry[retry.index('--claude-mem-probe') + 1]), json.loads(probe))
+        self.script.write_text(json.dumps([None, invalid, invalid, None]))
+        self.cli(*retry[2:], env=flags_only)
+        self.assertEqual(len(self.calls()), 4)
+        self.assertIsNotNone(self.state()['learning'])
 
     def test_malformed_answers_retry_once(self):
         for invalid, error in [
