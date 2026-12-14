@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import shutil
 import shlex
 import sqlite3
 import subprocess
@@ -412,6 +413,8 @@ def bundled_adapter(cmd, mode):
     if not (isinstance(cmd, list) and len(cmd) == 3 and cmd[2] == mode and Path(cmd[1]).is_absolute() and Path(cmd[1]).resolve() == ADAPTER):
         return False
     # The probe runs the adapter with this interpreter, so the dispatched one must be the same executable.
+    if os.sep in cmd[0] and not Path(cmd[0]).is_absolute():
+        return False  # a relative interpreter path depends on the directory it is resolved from
     interpreter = cmd[0] if os.sep in cmd[0] else shutil.which(cmd[0])
     return bool(interpreter) and os.path.realpath(interpreter) == os.path.realpath(sys.executable)
 

@@ -226,6 +226,19 @@ class ReadinessTest(unittest.TestCase):
         other = self.root / 'python3'; other.write_text('#!/bin/sh\nexit 0\n'); other.chmod(0o755)
         self.assertTrue(runner.bundled_adapter([str(same), adapter, 'agent'], 'agent'))
         self.assertFalse(runner.bundled_adapter([str(other), adapter, 'agent'], 'agent'))
+        self.assertFalse(runner.bundled_adapter(['./venv/bin/python', adapter, 'agent'], 'agent'))
+        # The documented bare 'python3' is looked up on PATH and must be the runner's interpreter.
+        bindir = self.root / 'bin'; bindir.mkdir(); (bindir / 'python3').symlink_to(sys.executable)
+        with patch.dict(os.environ, {'PATH': str(bindir)}):
+            self.assertTrue(runner.bundled_adapter(['python3', adapter, 'agent'], 'agent'))
+        with patch.dict(os.environ, {'PATH': str(self.root)}):  # PATH finds the stub python3 instead
+            self.assertFalse(runner.bundled_adapter(['python3', adapter, 'agent'], 'agent'))
+        # The documented invocation reaches the readiness check (which fails here: no hooks configured).
+        documented = json.dumps(['python3', adapter, 'reviewer'])
+        with patch.dict(os.environ, {'PATH': str(bindir)}):
+            result = self.cli('learn', str(self.path), '--reviewer', documented, env={**env, 'PATH': str(bindir)})
+        self.assertNotIn('not the bundled Codex adapter', result.stderr)
+        self.assertIn('npx claude-mem install --ide codex-cli', result.stderr)
         self.assertFalse(runner.bundled_adapter(['/another/profile/bin/python3', adapter, 'agent'], 'agent'))
         self.assertFalse(runner.bundled_adapter([sys.executable, adapter, 'agent', '--x'], 'agent'))
         self.assertFalse(runner.bundled_adapter([sys.executable, adapter, 'agent'], 'reviewer'))
