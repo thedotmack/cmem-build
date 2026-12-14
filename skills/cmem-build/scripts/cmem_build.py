@@ -154,10 +154,12 @@ def make_prompt(path,state):
     stage=current_stage(state)
     if stage is None or state['status']!='active':
         raise ValueError('No active stage.')
+    run_dir = Path(path).resolve()
+    prior_results = [{**row, 'artifact': str(run_dir / row['artifact'])} for row in state['results'][-12:]]
     data={'run_id':state['run_id'],'stage':stage,'authorized_endpoint':state['endpoint'],
           'original_human_request':(Path(path)/'original-request-and-human-clarifications.md').read_text(encoding='utf-8'),
           'intent_version':state['intent_versions'][-1]['version'],'intentions':intents(state),
-          'prior_results':state['results'][-12:], 'steering':state['steering'][-5:],
+          'prior_results':prior_results, 'steering':state['steering'][-5:],
           'working_directory':state['cwd']}
     deliverable = ''
     if stage in ('research', 'make-plan'):

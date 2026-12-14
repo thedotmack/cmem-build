@@ -15,21 +15,24 @@ ADAPTER = [sys.executable, str(SCRIPTS / 'codex_adapter.py')]
 
 
 class PlanningArtifactTest(unittest.TestCase):
-    def run_plan(self, artifact):
+    def run_plan(self, artifact, endpoint='make-plan'):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
+        project = root / 'project'
+        project.mkdir()
         request = root / 'request.md'
         intent = root / 'intent.md'
         request.write_text('Plan how to handle record separators.', encoding='utf-8')
         intent.write_text('- Produce a plan with a data sample.\n', encoding='utf-8')
         init = subprocess.run(
-            RUNNER + ['init', '--cwd', tmp.name, '--home', tmp.name, '--endpoint', 'make-plan',
+            RUNNER + ['init', '--cwd', str(project), '--home', str(root / 'store'), '--endpoint', endpoint,
                       '--request', str(request), '--intent', str(intent)],
             text=True, capture_output=True, check=True, timeout=10,
         )
         path = Path(init.stdout.strip())
-        with fake_codex(root, stage_artifacts={'research': 'Research notes.\n', 'make-plan': artifact}) as log:
+        artifacts = {'research': 'Research notes.\n', 'make-plan': artifact, 'do': None}
+        with fake_codex(root, stage_artifacts=artifacts) as log:
             run = subprocess.run(
                 RUNNER + ['run', str(path), '--agent', json.dumps(ADAPTER + ['agent']),
                           '--reviewer', json.dumps(ADAPTER + ['reviewer'])],
@@ -71,6 +74,16 @@ class PlanningArtifactTest(unittest.TestCase):
         self.assertEqual(payload['artifact'], artifact)
         self.assertEqual(payload['event']['id'], result['id'])
         self.assertEqual(payload['event']['artifact_sha256'], checksum)
+
+    def test_consuming_stages_read_accepted_artifacts_from_project(self):
+        plan = 'Implement the parser in two phases.\n'
+        _, run, state, invocations = self.run_plan(plan, endpoint='do')
+        self.assertEqual(run.returncode, 0, run.stderr)
+        reads = {row['stage']: row['accepted_artifacts'] for row in invocations if row['mode'] == 'agent'}
+        self.assertEqual(reads['make-plan']['research'], 'Research notes.\n')
+        self.assertEqual(reads['do']['make-plan'], plan)
+        for result in state['results']:
+            self.assertFalse(Path(result['artifact']).is_absolute())
 
     def test_oversize_plan_fails_before_stage_commit(self):
         path, run, state, invocations = self.run_plan('x' * 400_001)

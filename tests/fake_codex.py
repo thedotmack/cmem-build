@@ -66,7 +66,12 @@ def main():
     artifacts_file = directory / "stage_artifacts.json"
     if artifacts_file.exists() and mode == "agent":
         context = prompt.split("\n# Current build context\n", 1)[1]
-        invocation["stage"] = json.JSONDecoder().raw_decode(context)[0]["stage"]
+        data = json.JSONDecoder().raw_decode(context)[0]
+        invocation["stage"] = data["stage"]
+        invocation["accepted_artifacts"] = {
+            row["stage"]: Path(row["artifact"]).read_text(encoding="utf-8")
+            for row in data["prior_results"] if row["decision"] == "accept"
+        }
     if mode == "stage":
         invocation["payload"] = payload
     with (directory / "invocations.jsonl").open("a", encoding="utf-8") as log:
