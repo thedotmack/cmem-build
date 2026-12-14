@@ -19,6 +19,8 @@ class CodexModelTest(unittest.TestCase):
         else:
             role = 'reviewer'
             payload = {'type': mode}
+            if mode in ('live', 'stage'):
+                payload['stage'] = 'research'
 
         with tempfile.TemporaryDirectory() as temp, fake_codex(Path(temp), **environment) as log:
             run = subprocess.run(

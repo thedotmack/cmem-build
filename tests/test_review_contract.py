@@ -96,6 +96,17 @@ class ReviewContractTest(unittest.TestCase):
                 expected = PLANNING_STATUSES | ({'verified'} if stage == 'do' else set())
                 self.assertEqual(set(prompt_data['allowed_statuses']), expected)
 
+    def test_missing_stage_rejected_before_codex_when_deriving_statuses(self):
+        for kind in ('live', 'stage'):
+            payload = {'type': kind, 'valid_evidence_ids': ['E00001']}
+            with (self.subTest(kind=kind),
+                  patch.object(sys, 'argv', ['codex_adapter.py', 'reviewer']),
+                  patch.object(sys, 'stdin', io.StringIO(json.dumps(payload))),
+                  patch.object(adapter, 'execute', return_value={}) as execute):
+                with self.assertRaisesRegex(KeyError, 'stage'):
+                    adapter.main()
+                execute.assert_not_called()
+
     def test_learning_can_cite_blocked_receipt_without_evidence_events(self):
         path, state = self.start_run()
         runner.prepare(path, state)

@@ -48,7 +48,7 @@ def reviewer_prompt(data):
                                           and event.get('kind') == 'evidence' and isinstance(event.get('id'), str)]
         if 'allowed_statuses' not in data:
             statuses = ASSESS['properties']['status']['enum']
-            data['allowed_statuses'] = [s for s in statuses if s != 'verified' or data.get('stage') not in ('research', 'make-plan')]
+            data['allowed_statuses'] = [s for s in statuses if s != 'verified' or data['stage'] not in ('research', 'make-plan')]
         rules = ('In assessments, cite only IDs from valid_evidence_ids. '
                  'Choose assessment statuses from allowed_statuses. Every status except unverified needs evidence. '
                  'Verified requires actual execution proof and is unavailable during research and make-plan. '
