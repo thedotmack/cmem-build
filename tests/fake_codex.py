@@ -71,6 +71,10 @@ def probe(args, prompt):
     token = re.search(r"cmem-build-probe-[0-9a-f]+", prompt).group(0)
     with open(Path(__file__).parent / "invocations.jsonl", "a", encoding="utf-8") as log:
         print(json.dumps({"mode": "probe", "argv": args}), file=log)
+    log_path = Path(__file__).parent / "invocations.jsonl"
+    first = sum('"probe"' in line for line in log_path.read_text().splitlines()) == 1
+    if mode == "no-context-first":  # only the first launch (the first stage agent) misses its timeline
+        mode = "no-context" if first else "ok"
     answer = {"context": "no" if mode == "no-context" else "yes", "project": "fixture",
               "first_row_id": {"foreign-row": "#S2", "empty-project": "", "blank-row": ""}.get(mode, "#S1")}
     if mode == "no-context":

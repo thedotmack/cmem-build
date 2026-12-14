@@ -186,6 +186,10 @@ def execute(prompt,schema,readonly,stream=False,*,role='agent'):
             if p.stdin and not p.stdin.closed:p.stdin.close()
 
 
+def stage_readonly(stage):
+    return stage in ('research','make-plan')  # these stages only read; others may change the workspace
+
+
 def main():
     mode=sys.argv[1] if len(sys.argv)>1 else ''
     data=json.loads(sys.stdin.readline())
@@ -195,16 +199,19 @@ def main():
         prompt=data['prompt']
         stage=data['stage']
         # Release can require network/host permissions; never bypass the sandbox.
-        result=execute(prompt,RESULT,readonly=stage in ('research','make-plan'),stream=True)
+        result=execute(prompt,RESULT,readonly=stage_readonly(stage),stream=True)
         # Codex never receives a live correction, so it can acknowledge only corrections its prompt carried.
         carried={i for i in data.get('steering_ids') or [] if isinstance(i,str)}  # from the runner, not parsed from the prompt
         acks=result.pop('steering_applied',None)
         applied=[i for i in acks if isinstance(i,str) and i in carried] if isinstance(acks,list) else []
         emit({'type':'result',**result,'steering_applied':applied})
     elif mode=='probe':
-        # Launch Codex as stage agents (workspace-write) and reviewers (read-only) are launched, to prove Claude-Mem runs under both.
+        # Launch Codex exactly as this run's stage agents (in each sandbox its remaining stages use) and its reviewers
+        # (read-only) are launched, to prove Claude-Mem runs under every one of them.
+        stages=data.get('stages')
+        modes={stage_readonly(s) for s in stages} if isinstance(stages,list) else {True,False}
         launches=[]
-        for role,readonly in (('agent',False),('reviewer',True)):
+        for role,readonly in [('agent',m) for m in (True,False) if m in modes]+[('reviewer',True)]:
             token='cmem-build-probe-'+uuid.uuid4().hex[:12]
             launches.append({'role':role,'readonly':readonly,'token':token,
                              'answer':execute(PROBE_PROMPT.format(token=token),PROBE,readonly=readonly,role=role)})

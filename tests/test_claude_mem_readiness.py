@@ -132,13 +132,13 @@ class ReadinessTest(unittest.TestCase):
         claude_mem_fixture.create_db(data / 'claude-mem.db')
         return data
 
-    def codex_check(self, probe='ok', **home):
+    def codex_check(self, probe='ok', stages=('do',), **home):
         env = {'CODEX_HOME': str(self.codex_home(**home)), 'CLAUDE_MEM_DATA_DIR': str(self.claude_mem_data()),
                'FAKE_CLAUDE_MEM_DB': str(self.root / 'claude-mem' / 'claude-mem.db'), 'FAKE_CODEX_PROBE': probe,
                'CMEM_BUILD_CLAUDE_MEM_WAIT': '0'}
         with fake_codex(self.root, **env) as log:
             try:
-                return runner.check_claude_mem('codex', self.root)
+                return runner.check_claude_mem('codex', self.root, stages=list(stages))
             finally:
                 self.launches = [json.loads(line) for line in log.read_text().splitlines() if '"probe"' in line]
 
@@ -162,6 +162,29 @@ class ReadinessTest(unittest.TestCase):
                 with self.assertRaisesRegex(runner.ClaudeMemNotReady, problem):
                     self.codex_check(**options)
 
+    def sandboxes(self):
+        return [x['argv'][x['argv'].index('--sandbox') + 1] for x in self.launches]
+
+    def test_codex_probe_uses_the_sandboxes_the_run_will_use(self):
+        for stages, expected in ((['research'], ['read-only', 'read-only']), (['research', 'make-plan', 'do'], ['read-only', 'workspace-write', 'read-only']),
+                                 (['babysit', 'release'], ['workspace-write', 'read-only']), ([], ['read-only'])):
+            with self.subTest(stages=stages):
+                ready = self.codex_check(stages=stages)
+                self.assertEqual(self.sandboxes(), expected)
+                self.assertEqual([x['sandbox'] for x in ready['launches']], expected)
+                self.assertEqual(ready['launches'][-1]['role'], 'reviewer')
+
+    def test_read_only_agent_without_timeline_blocks_a_research_run(self):
+        with self.assertRaisesRegex(runner.ClaudeMemNotReady, 'the agent launch.*got no Claude-Mem timeline'):
+            self.codex_check('no-context-first', stages=['research'])
+        self.assertEqual(self.sandboxes(), ['read-only', 'read-only'])  # the reviewer launch passed; the read-only agent did not
+
+    def test_runner_probes_only_the_remaining_stages(self):
+        self.start()
+        with patch.object(runner, 'check_claude_mem', return_value={'host': 'command', 'launches': [], 'timeline': 'present'}) as check:
+            runner.require_claude_mem(self.path, runner.load(self.path), 'command', None)
+        self.assertEqual(check.call_args.args[3], ['research'])
+
     def test_codex_check_accepts_a_new_project_with_no_timeline_rows(self):
         self.assertEqual(self.codex_check('empty-project')['timeline'], 'empty-project')
 
@@ -179,7 +202,8 @@ class ReadinessTest(unittest.TestCase):
             if live: os.environ['PATH'] = live['CMEM_BUILD_LIVE_PATH']
             ready = runner.check_claude_mem('codex', ROOT)
         print(json.dumps(ready))
-        self.assertEqual([x['role'] for x in ready['launches']], ['agent', 'reviewer'])
+        self.assertEqual([(x['role'], x['sandbox']) for x in ready['launches']],
+                         [('agent', 'read-only'), ('agent', 'workspace-write'), ('reviewer', 'read-only')])
         self.assertTrue(all(x['tool_events'] >= 1 for x in ready['launches']))
 
     def test_claude_code_host_stops_until_launches_can_be_verified(self):

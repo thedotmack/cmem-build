@@ -298,11 +298,11 @@ def claude_mem_db(host):
     return db
 
 
-def launch_probe(host, cwd, timeout, args):
+def launch_probe(host, cwd, timeout, args, stages):
     """Run the launch probe: it starts the host's stage agent and reviewer and prints each launch's token and answer."""
     started = int(time.time() * 1000)
     try:
-        p = subprocess.run(args, input='{}\n', cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(args, input=json.dumps({'stages': stages})+'\n', cwd=cwd, capture_output=True, text=True, timeout=timeout)
         launches = json.loads(p.stdout.strip().splitlines()[-1])['launches'] if p.returncode == 0 else None
         if launches is not None and (not isinstance(launches, list) or not launches or not all(
                 isinstance(x, dict) and isinstance(x.get('role'), str) and isinstance(x.get('token'), str) and x['token']
@@ -363,8 +363,11 @@ def verify_launch(host, db, launch, wait):
             'timeline_row': row_id or None, 'tool_events': tool_events, 'observations': observations, 'session': session[2]}
 
 
-def check_claude_mem(host, cwd, probe=None):
-    """Verify that the agents this host starts get the Claude-Mem timeline and are recorded. Never sends observations."""
+def check_claude_mem(host, cwd, probe=None, stages=None):
+    """Verify that the agents this host starts get the Claude-Mem timeline and are recorded. Never sends observations.
+
+    stages lists the stages the run may still dispatch (None: assume any). The probe launches a stage agent for each
+    sandbox those stages use, plus a reviewer."""
     if host not in CLAUDE_MEM_HOSTS:
         raise not_ready(host or 'unset', 'no host was named, so timeline delivery cannot be checked.',
                         f'pass --claude-mem-host ({"|".join(CLAUDE_MEM_HOSTS)}) or set CMEM_BUILD_CLAUDE_MEM_HOST.')
@@ -384,8 +387,8 @@ def check_claude_mem(host, cwd, probe=None):
     wait = int(os.environ.get('CMEM_BUILD_CLAUDE_MEM_WAIT') or 300)
     args = [sys.executable, str(ADAPTER), 'probe'] if host == 'codex' else probe
     launches = [verify_launch(host, db, x, wait)
-                for x in launch_probe(host, cwd, int(os.environ.get('CMEM_BUILD_CLAUDE_MEM_PROBE_TIMEOUT') or 900), args)]
-    missing = [r for r in ('agent', 'reviewer') if r not in {x['role'] for x in launches}]
+                for x in launch_probe(host, cwd, int(os.environ.get('CMEM_BUILD_CLAUDE_MEM_PROBE_TIMEOUT') or 900), args, stages)]
+    missing = [r for r in (('agent', 'reviewer') if stages is None or stages else ('reviewer',)) if r not in {x['role'] for x in launches}]
     if missing:
         raise not_ready(host, f'the launch probe verified no {" or ".join(missing)} launch; a stage agent and a reviewer must both be launched and recorded.',
                         'make the probe launch both roles (see docs/RUNTIME.md, Claude-Mem readiness).')
@@ -401,7 +404,9 @@ def check_claude_mem(host, cwd, probe=None):
 
 
 def require_claude_mem(path, state, host, probe):
-    ready = check_claude_mem(host, state['cwd'], probe)
+    stage = current_stage(state)
+    stages = list(STAGES[STAGES.index(stage):STAGES.index(state['endpoint'])+1]) if stage else []
+    ready = check_claude_mem(host, state['cwd'], probe, stages)
     event(state, 'claude-mem-ready', **ready)
     save(path, state)
     return ready
