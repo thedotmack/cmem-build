@@ -52,3 +52,15 @@ Without `--ledger`, the path comes from `PROMPT_INTELLIGENCE_LEDGER`, then `~/.l
 CMEM Build does this in `skills/cmem-build/scripts/cmem_build.py` and keeps one ledger per `CMEM_BUILD_HOME` at `prompt-intelligence/ledger.jsonl`.
 
 Ship this directory beside `skills/`. The CMEM Build runner imports it from the plugin root.
+
+## What did the build actually deliver?
+
+From the directory containing this package, run the following with Python 3.10 or newer.
+
+```sh
+python3 -m prompt_intelligence.report RUN_ID --ledger /path/to/ledger.jsonl
+```
+
+The report shows the latest intent version, the last assessment of each intention, its reason and the evidence IDs. Add `--json` for the underlying records or `--source HOST` when two hosts use the same run ID. A verified assessment without an evidence ID displays as missing evidence. An ID is a reference for you to check. This command never calls a model, fetches the referenced evidence or applies a proposed skill change.
+
+Publish all intentions together on each revision. A verdict without an explicit intent version applies to the most recently recorded intentions in ledger order. Pass the original version with delayed verdicts. Keep reports private because they include request text.
