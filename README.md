@@ -30,8 +30,12 @@ python3 -m unittest discover -s tests -v
 
 The test fixture exercises actual subprocess dispatch, checkpoint steering, evidence-linked scoring, stage transitions, and proposal adoption without paid inference or external writes. It is synthetic, not a production build. See the runtime guide for host-specific limitations.
 
+## Prompt Intelligence
+
+The ledger, report and reviewer skill now live in the [Prompt Intelligence repository](https://github.com/thedotmack/prompt-intelligence). This plugin bundles a [pinned copy](prompt-intelligence.lock) in `prompt_intelligence/` so the runner works without a separate package install. See the [update instructions](docs/RUNTIME.md#updating-prompt-intelligence).
+
 ## Versioning and distribution
 
 `skills/` is the reusable source; `.claude-plugin/plugin.json` is the standalone manifest. The Claude-Mem plugin can vendor a reviewed version of `skills/`, `prompt_intelligence/` and the root `PILLARS.md` side by side, keeping the `cmem-build` orchestrator and sibling skill files together. The runner imports `prompt_intelligence` from beside `skills/` and fails to start without it. Without `PILLARS.md` beside `skills/`, runs take no pillar snapshot and proposals skip the pillar check. Do not ship machine-local run receipts. This bootstrap has not replaced the existing Claude-Mem plugin skills.
 
-Status: initial private bootstrap, not a public production release. Live steering depends on host support; the Codex adapter uses safe-checkpoint correction rather than in-flight interruption. The native Claude Code plugin has not been exercised on an authenticated Claude Code session in this bootstrap.
+This is an early public version. Live steering depends on host support; the Codex adapter uses safe-checkpoint correction rather than in-flight interruption. The native Claude Code plugin has not been exercised on an authenticated Claude Code session in this bootstrap.

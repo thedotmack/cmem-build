@@ -5,6 +5,7 @@
   "author": {
     "name": "Claude-Mem"
   },
+  "repository": "https://github.com/thedotmack/cmem-build",
   "skills": [
     "./prompt_intelligence/skills/"
   ]

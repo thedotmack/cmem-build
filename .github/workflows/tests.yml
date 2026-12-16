@@ -17,6 +17,13 @@ jobs:
         python-version: ['3.10', '3.12', '3.13']
     steps:
       - uses: actions/checkout@v4
+      - name: Verify the bundled Prompt Intelligence package
+        if: matrix.python-version == '3.12'
+        run: |
+          revision=$(cat prompt-intelligence.lock)
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          git fetch --no-tags --depth=1 https://github.com/thedotmack/prompt-intelligence.git "$revision"
+          git diff --exit-code "$revision:prompt_intelligence" HEAD:prompt_intelligence
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}

@@ -95,6 +95,23 @@ CMEM Build owns and persists the Prompt Intelligence ledger, which Claude-Mem ha
 
 The ledger is the separate [`prompt_intelligence` package](../prompt_intelligence/README.md), which ships with its reviewer skill. The runner uses only its public interface. Keep the package directory beside `skills/` when you copy or vendor the plugin. The ledger is private like the receipts; do not commit it.
 
+### Updating Prompt Intelligence
+
+Make changes to the package and its tests in [Prompt Intelligence](https://github.com/thedotmack/prompt-intelligence). Keep the CMEM Build runner and integration tests here. The full upstream commit ID in [prompt-intelligence.lock](../prompt-intelligence.lock) pins the bundled package. CI compares the committed directory with that exact upstream tree, including the reviewer skill.
+
+To update, start from a clean checkout of CMEM Build. Replace `v0.1.0` with the reviewed tag and run these commands at the repository root.
+
+```sh
+git fetch --no-tags https://github.com/thedotmack/prompt-intelligence.git refs/tags/v0.1.0
+git rev-parse 'FETCH_HEAD^{commit}' > prompt-intelligence.lock
+git restore --source=FETCH_HEAD --staged --worktree -- prompt_intelligence/
+git add prompt-intelligence.lock
+git diff --cached
+python3 -m unittest discover -s tests -v
+```
+
+Review the changes and commit the lock file and package together. Keep local ledgers outside the package.
+
 ## Learning and skill releases
 
 For each release, set `[project].version` in `pyproject.toml` and `version` in `.claude-plugin/plugin.json` to the same value.
