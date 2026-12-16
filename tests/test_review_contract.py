@@ -75,18 +75,33 @@ class ReviewContractTest(unittest.TestCase):
         path, state = self.start_run()
         for stage in ('research', 'make-plan', 'do'):
             with self.subTest(stage=stage):
-                runner.prepare(path, state)
+                prompt = runner.prepare(path, state)['prompt']
+                instructions, context = prompt.split('# Current build context\n', 1)
+                self.assertIn('what this stage must deliver', instructions)
+                self.assertEqual(json.JSONDecoder().raw_decode(context)[0]['authorized_endpoint'], 'do')
                 runner.record_result(path, state, {'status': 'complete', 'summary': 'Report', 'evidence': [
                     {'kind': 'document', 'ref': stage, 'description': 'Report'}]})
                 payload = runner.review_payload(path, state)
                 expected = PLANNING_STATUSES | ({'verified'} if stage == 'do' else set())
                 self.assertEqual(set(payload['allowed_statuses']), expected)
                 rules, prompt_data = capture_prompt(payload)
+                self.assertEqual(prompt_data['effective_prompt'], prompt)
                 self.assertEqual(set(prompt_data['allowed_statuses']), expected)
                 self.assertIn('unavailable during research and make-plan', rules)
                 runner.apply_review(path, state, {'decision': 'accept', 'reason': 'Reviewed', 'assessments': [
                     {'intent_id': 'I01', 'status': 'planned', 'evidence_ids': payload['event']['evidence'],
                      'reason': 'Documented'}]})
+
+    def test_learning_preserves_the_requested_stopping_point(self):
+        path, state = self.start_run()
+        runner.prepare(path, state)
+        runner.record_result(path, state, {'status': 'blocked', 'summary': 'Source unavailable.'})
+        runner.apply_review(path, state, {'decision': 'blocked', 'reason': 'Missing input.'})
+        _, data = capture_prompt(runner.learning_payload(path, state))
+        self.assertEqual(data['outcome'], 'blocked')
+        self.assertEqual(data['endpoint'], 'do')
+        self.assertEqual(data['original_request'].strip(), 'Produce an artifact.')
+        self.assertEqual(data['review_skill'], runner.pi.skill_text())
 
     def test_legacy_review_payloads(self):
         history = [{'id': 'E00001', 'kind': 'evidence'}, {'id': 'E00002', 'kind': 'checkpoint'}]

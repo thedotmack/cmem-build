@@ -23,7 +23,8 @@ The ledger holds review and learning records only. It does not hold session hist
 import prompt_intelligence as pi
 
 pi.record(ledger_path, 'verdict', source='my-host', run_id='r1', stage='do', review_type='stage',
-          decision='accept', reason='Tests pass.', assessments={'I01': {'status': 'verified'}})
+          decision='accept', reason='The previous client read the new export unchanged.',
+          assessments={'I01': {'status': 'verified', 'evidence_ids': ['compatibility-run-42']}})
 pi.query(ledger_path, type='verdict', run_id='r1')        # oldest first; limit= keeps the newest N
 pi.skill_history(ledger_path, 'do')                       # proposals, revisions and outcomes for one skill
 pi.SKILL_PATH                                             # the reviewer skill shipped with the package
@@ -44,7 +45,7 @@ Without `--ledger`, the path comes from `PROMPT_INTELLIGENCE_LEDGER`, then `~/.l
 
 ## Plugging in another host
 
-1. Load [the reviewer skill](skills/prompt-intelligence/SKILL.md) into a fresh-context reviewer.
+1. Load [the reviewer skill](skills/prompt-intelligence/SKILL.md) into a fresh-context reviewer. Supply the original request, the proposed assignment and its authorized scope as early as possible so the reviewer can catch a misleading definition of done.
 2. Record each intention when the human agrees to it, each review decision as a `verdict`, and each correction as an `intervention`.
 3. After the run, record the learning decision. Record a `skill_revision` only when a human adopts the proposal, and a `revision_outcome` when a later comparable run assesses it.
 4. Before the next learning review, give the reviewer `skill_history` for the skills that ran, so it builds on earlier proposals and outcomes.
