@@ -10,6 +10,8 @@ CMEM Build is an intent-driven, self-improving build plugin. Its skills, prompts
 - **Why it matters** — An instruction can steer an agent away from the human’s intent, send it in circles, or lead it to report success before the work is done.
 - **Rules out** — Merging or adopting unaudited text, including proposed skill revisions, runner and adapter prompts, reviewer instructions, documentation and the README itself.
 
+Before handing off an assignment, ask whether someone could follow every instruction and still leave the human's request unmet. Check the reverse too. Could an instruction push them past the requested stopping point? Correct the assignment where it defines success.
+
 Record what the audit checked, its findings and any correction with the change.
 
 ## Pillar 2 — Claude-Mem runs underneath
