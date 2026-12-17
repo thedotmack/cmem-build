@@ -6,36 +6,50 @@
 
 # CMEM Build
 
-One build skill, from idea to verified human intent. A versioned suite adapted from the Claude-Mem build flow, running with Claude-Mem as its required engine.
+Skill instructions for Claude Code, Codex and any other agent that reads `SKILL.md` files. They take one agreed idea all the way to verified delivery:
 
 **Idea → Intent → Research → Make Plan → Do → Babysit → Release → Childhood**
 
-Prompt Intelligence inspects material events in fresh contexts, steers when useful and independently evaluates each intention at handoffs. After completion it proposes a skill revision only when the evidence justifies one. Prompt Designer and Prompt Audit are used within that learning pass, not as recursive mandatory subprocesses.
+There is no runner, server or adapter. The agent you already use reads the skills and does the work with its own tools and its own subagents. Claude-Mem runs underneath as the memory engine.
 
-## Start here
+Prompt Intelligence runs throughout. It watches for drift from the human's intention, checks each intention against evidence at stage handoffs, and at the end proposes at most one skill revision, which a human decides whether to adopt.
 
-- [Pillars](PILLARS.md)
-- [Bootstrap outline and original Intent Spec](docs/BOOTSTRAP.md)
-- [Runtime and adapter guide](docs/RUNTIME.md)
-- [Upstream provenance](docs/PROVENANCE.md)
-- [Prompt Intelligence ledger](prompt_intelligence/README.md)
+## Install
 
-Load this checkout as a standalone Claude Code plugin, e.g. `claude --plugin-dir /absolute/path/to/cmem-build`, then invoke `/cmem-build:cmem-build` with your objective. The stage skills can also be used individually. Use Python 3.10+ for the bundled runner. The included Codex adapter uses an existing authenticated CLI; native host subagents can use checkpoint mode. Claude-Mem is the required engine and runs in the host. It keeps observations and session context; CMEM Build doesn't duplicate them. CMEM Build owns and persists the Prompt Intelligence ledger of intentions, review verdicts, interventions, learning proposals and skill revisions with their outcomes. It adds no other service, needs no new model subscription, and changes no Claude-Mem schema.
-
-## Test
+Claude Code: load the repository as a plugin, then run `/cmem-build:cmem-build` with your objective.
 
 ```sh
-python3 -m unittest discover -s tests -v
+claude --plugin-dir /absolute/path/to/cmem-build
 ```
 
-The test fixture exercises actual subprocess dispatch, checkpoint steering, evidence-linked scoring, stage transitions, and proposal adoption without paid inference or external writes. It is synthetic, not a production build. See the runtime guide for host-specific limitations.
+Codex: link the skill folders into your Codex skills folder, then ask Codex to use the `cmem-build` skill.
 
-## Prompt Intelligence
+```sh
+for skill in /absolute/path/to/cmem-build/skills/*/; do ln -s "$skill" ~/.agents/skills/; done
+```
 
-The ledger, report and reviewer skill now live in the [Prompt Intelligence repository](https://github.com/thedotmack/prompt-intelligence). This plugin bundles a [pinned copy](prompt-intelligence.lock) in `prompt_intelligence/` so the runner works without a separate package install. See the [update instructions](docs/RUNTIME.md#updating-prompt-intelligence).
+Other agents: point the agent at `skills/cmem-build/SKILL.md`. Keep the `skills/` folders side by side, because the build skill links to its stage skills by relative path.
 
-## Versioning and distribution
+Every stage skill also works on its own.
 
-`skills/` is the reusable source; `.claude-plugin/plugin.json` is the standalone manifest. The Claude-Mem plugin can vendor a reviewed version of `skills/`, `prompt_intelligence/` and the root `PILLARS.md` side by side, keeping the `cmem-build` orchestrator and sibling skill files together. The runner imports `prompt_intelligence` from beside `skills/` and fails to start without it. Without `PILLARS.md` beside `skills/`, runs take no pillar snapshot and proposals skip the pillar check. Do not ship machine-local run receipts. This bootstrap has not replaced the existing Claude-Mem plugin skills.
+## Skills
 
-This is an early public version. Live steering depends on host support; the Codex adapter uses safe-checkpoint correction rather than in-flight interruption. The native Claude Code plugin has not been exercised on an authenticated Claude Code session in this bootstrap.
+| Skill | What it does |
+|---|---|
+| [cmem-build](skills/cmem-build/SKILL.md) | Carries the intention through the stages to the authorized endpoint |
+| [idea](skills/idea/SKILL.md) | Explores whether and what to build, with the human |
+| [intent](skills/intent/SKILL.md) | Captures the agreed result as short, checkable bullets |
+| [research](skills/research/SKILL.md) | Gathers technical evidence |
+| [make-plan](skills/make-plan/SKILL.md) | Turns research into phases |
+| [do](skills/do/SKILL.md) | Implements and verifies each phase |
+| [babysit](skills/babysit/SKILL.md) | Takes a pull request through review and CI |
+| [release](skills/release/SKILL.md) | Delivers through the project's release path |
+| [childhood](skills/childhood/SKILL.md) | Verifies what users actually received |
+| [prompt-intelligence](skills/prompt-intelligence/SKILL.md) | Watches for drift and learns once from the result |
+| [prompt-designer](skills/prompt-designer/SKILL.md) | Writes or minimally revises a prompt |
+| [prompt-audit](skills/prompt-audit/SKILL.md) | Audits how instructions will actually behave |
+
+## More
+
+- [Pillars](PILLARS.md)
+- [Upstream provenance](docs/PROVENANCE.md)
