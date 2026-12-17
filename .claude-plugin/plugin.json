@@ -1,12 +1,9 @@
 {
   "name": "cmem-build",
   "version": "0.5.0",
-  "description": "Intent-driven, self-improving engineering workflow",
+  "description": "Intent-driven build skills for Claude Code, Codex and other agents",
   "author": {
     "name": "Claude-Mem"
   },
-  "repository": "https://github.com/thedotmack/cmem-build",
-  "skills": [
-    "./prompt_intelligence/skills/"
-  ]
+  "repository": "https://github.com/thedotmack/cmem-build"
 }
